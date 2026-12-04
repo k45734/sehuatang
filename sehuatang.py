@@ -15,9 +15,9 @@ RSS_SAVE_PATH = os.path.join(MY_DIR, "rss.xml")
 DB_PATH = os.path.join(MY_DIR, "sehuatang.db")
 BOARD_LIST = ["104", "152", "36", "37", "2", "103"]
 
-CHALLENGE_WAIT_SECONDS = 25
+CHALLENGE_WAIT_SECONDS = 20
 CHALLENGE_MAX_RETRIES = 2
-BOARD_DELAY_SECONDS = 4.0
+BOARD_DELAY_SECONDS = 3.5
 DETAIL_DELAY_SECONDS = 1.5
 MAX_ITEMS_PER_BOARD = 15
 SAVE_DEBUG_HTML_ON_EMPTY = True
@@ -27,6 +27,11 @@ CHALLENGE_MARKERS = (
     "Checking your browser",
     "challenges.cloudflare.com",
     "cf-browser-verification",
+)
+
+GATE_MARKERS = (
+    "确认访问",
+    "You are about to visit",
 )
 
 
@@ -82,9 +87,11 @@ def find_challenge_markers(html: str) -> list[str]:
     return [m for m in CHALLENGE_MARKERS if m in html]
 
 
-def is_challenge_page(html: str) -> bool:
-    """Cloudflare 챌린지 대기 화면 여부 판별"""
-    return len(find_challenge_markers(html)) > 0
+def is_gate_page(html: str) -> bool:
+    """'确认访问 / You are about to visit' 중간 확인 화면 여부"""
+    if not html:
+        return False
+    return any(m in html for m in GATE_MARKERS)
 
 
 def create_browser_session(playwright):
@@ -106,6 +113,7 @@ def create_browser_session(playwright):
         locale="en-US",
     )
     page = context.new_page()
+    page.set_default_timeout(15000)
     return browser, context, page
 
 
@@ -115,15 +123,64 @@ def wait_for_challenge_clear(page, timeout_sec: int = CHALLENGE_WAIT_SECONDS) ->
     html = page.content()
 
     while time.time() < deadline:
-        if not is_challenge_page(html):
+        if not find_challenge_markers(html):
             return html
-        time.sleep(2.0)
+        time.sleep(1.5)
         try:
             html = page.content()
         except Exception as e:
             log(f"   [DEBUG] 페이지 본문 조회 중 일시 오류: {e}")
 
     return html
+
+
+def click_gate_if_present(page, html: str) -> str:
+    """'确认访问 / Continue' (div.enter-btn) 중간 확인 화면 통과"""
+    if not is_gate_page(html):
+        return html
+
+    log("   [DEBUG] 중간 확인 화면('div.enter-btn') 감지 → 통과 시도")
+    before_cookies = len(page.context.cookies())
+
+    try:
+        page.wait_for_selector("div.enter-btn", state="visible", timeout=10000)
+        time.sleep(1.0)
+        btn = page.locator("div.enter-btn").first
+        btn.click(timeout=5000)
+        log(f"   [DEBUG] div.enter-btn 클릭 완료 (클릭 전 cookies={before_cookies})")
+    except Exception as e:
+        log(f"   [DEBUG] 일반 클릭 실패({e}), JS 클릭 시도...")
+        try:
+            page.evaluate("""() => {
+                const btn = document.querySelector('div.enter-btn, .enter-btn');
+                if (btn) btn.click();
+            }""")
+            log("   [DEBUG] JS 클릭 호출 완료")
+        except Exception as je:
+            log(f"   [DEBUG] JS 클릭도 실패: {je}")
+
+    deadline = time.time() + 15
+    while time.time() < deadline:
+        time.sleep(1.0)
+        try:
+            current_html = page.content()
+        except Exception:
+            continue
+        if not find_challenge_markers(current_html) and not is_gate_page(current_html):
+            break
+
+    try:
+        page.wait_for_load_state("domcontentloaded", timeout=15000)
+    except PlaywrightTimeoutError:
+        pass
+
+    final_html = wait_for_challenge_clear(page, timeout_sec=CHALLENGE_WAIT_SECONDS)
+    after_cookies = len(page.context.cookies())
+    log(
+        f"   [DEBUG] 확인 통과 후 | url={page.url} | title=\"{get_page_title(final_html)}\" "
+        f"| cookies={before_cookies}->{after_cookies} | len={len(final_html)}"
+    )
+    return final_html
 
 
 def fetch_html_with_retry(
@@ -136,31 +193,24 @@ def fetch_html_with_retry(
     max_retries: int = CHALLENGE_MAX_RETRIES,
     label: str = "페이지",
 ):
-    """챌린지 재시도 및 디버그 로그를 포함한 HTML 로드"""
+    """챌린지 재시도, 중간 확인 클릭 및 디버그 로그를 포함한 HTML 로드"""
     status_code = None
 
     for attempt in range(0, max_retries + 1):
         log(f"   [DEBUG] {label} 요청 시도 {attempt + 1}/{max_retries + 1}: {url}")
 
         try:
-            if attempt == 0:
-                response = page.goto(url, wait_until="domcontentloaded", timeout=35000)
-                status_code = response.status if response else None
-            else:
-                if attempt == max_retries:
-                    log("   [DEBUG] 챌린지 지속으로 새 브라우저 컨텍스트 재생성...")
-                    try:
-                        context.close()
-                        browser.close()
-                    except Exception:
-                        pass
-                    browser, context, page = create_browser_session(playwright)
-                    response = page.goto(url, wait_until="domcontentloaded", timeout=35000)
-                    status_code = response.status if response else None
-                else:
-                    log("   [DEBUG] 챌린지 재시도를 위해 페이지 새로고침 수행...")
-                    response = page.reload(wait_until="domcontentloaded", timeout=35000)
-                    status_code = response.status if response else None
+            if attempt == max_retries:
+                log("   [DEBUG] 새 브라우저 컨텍스트 재생성...")
+                try:
+                    context.close()
+                    browser.close()
+                except Exception:
+                    pass
+                browser, context, page = create_browser_session(playwright)
+
+            response = page.goto(url, wait_until="domcontentloaded", timeout=25000)
+            status_code = response.status if response else None
         except PlaywrightTimeoutError:
             log(f"   [DEBUG] 초기 로딩 타임아웃 발생 ({url}), 현재 DOM 상태 확인")
         except Exception as e:
@@ -173,13 +223,14 @@ def fetch_html_with_retry(
 
         log(
             f"   [DEBUG] 응답 요약 | status={status_code} | title=\"{title}\" "
-            f"| cookies={cookie_count} | markers={markers if markers else 'NONE'}"
+            f"| cookies={cookie_count} | len={len(html)} | markers={markers if markers else 'NONE'}"
         )
 
         if not markers:
+            html = click_gate_if_present(page, html)
             if wait_selector:
                 try:
-                    page.wait_for_selector(wait_selector, timeout=10000)
+                    page.wait_for_selector(wait_selector, timeout=8000)
                     html = page.content()
                     log(f"   [DEBUG] 셀렉터 '{wait_selector}' 확인 완료")
                 except PlaywrightTimeoutError:
@@ -187,7 +238,7 @@ def fetch_html_with_retry(
             return html, browser, context, page
 
         if attempt < max_retries:
-            backoff = 3.0 + random.uniform(0.5, 2.0)
+            backoff = 2.5 + random.uniform(0.5, 1.5)
             log(f"   [DEBUG] 챌린지 미해제 → {backoff:.1f}초 대기 후 재시도")
             time.sleep(backoff)
 
@@ -265,14 +316,14 @@ def run_full_crawler():
                 max_retries=CHALLENGE_MAX_RETRIES,
                 label="메인",
             )
-            if is_challenge_page(home_html):
+            if find_challenge_markers(home_html):
                 log("❌ 메인 페이지에서 Cloudflare 챌린지를 통과하지 못했습니다.")
                 return
 
             total_boards = len(BOARD_LIST)
             for idx, board in enumerate(BOARD_LIST):
                 if idx > 0:
-                    delay = BOARD_DELAY_SECONDS + random.uniform(0.5, 2.0)
+                    delay = BOARD_DELAY_SECONDS + random.uniform(0.5, 1.5)
                     log(f"⏳ 다음 게시판 이동 전 {delay:.1f}초 대기...")
                     time.sleep(delay)
 
@@ -290,7 +341,7 @@ def run_full_crawler():
                         max_retries=CHALLENGE_MAX_RETRIES,
                         label=f"게시판 {board}",
                     )
-                    if is_challenge_page(board_html):
+                    if find_challenge_markers(board_html):
                         log(f"⚠️ 게시판 {board} 챌린지 미통과로 건너뜁니다.")
                         continue
 
@@ -322,9 +373,9 @@ def run_full_crawler():
                             max_retries=1,
                             label=f"상세({board})",
                         )
-                        if is_challenge_page(detail_html):
+                        if find_challenge_markers(detail_html):
                             log(f"⚠️ 상세 페이지 챌린지 발생, 스킵: {detail_url}")
-                            time.sleep(2.0)
+                            time.sleep(1.5)
                             continue
 
                         mag_match = re.search(
@@ -352,13 +403,16 @@ def run_full_crawler():
                                 new_count += 1
                                 log(f"   ➕ 신규 추가 [{board}]: {title[:40]}")
 
-                        time.sleep(DETAIL_DELAY_SECONDS + random.uniform(0.2, 0.8))
+                        time.sleep(DETAIL_DELAY_SECONDS + random.uniform(0.2, 0.6))
                 except Exception as e:
                     log(f"⚠️ 게시판 {board} 처리 중 오류: {e}")
                     continue
         finally:
             try:
                 context.close()
+            except Exception:
+                pass
+            try:
                 browser.close()
             except Exception:
                 pass
