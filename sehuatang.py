@@ -15,7 +15,8 @@ RSS_SAVE_PATH = os.path.join(MY_DIR, "rss.xml")
 DB_PATH = os.path.join(MY_DIR, "sehuatang.db")
 BOARD_LIST = ["104", "152", "36", "37", "2", "103"]
 
-CHALLENGE_WAIT_SECONDS = 20
+CHALLENGE_WAIT_SECONDS = 35
+GATE_POST_CLICK_WAIT_SECONDS = 35
 CHALLENGE_MAX_RETRIES = 2
 BOARD_DELAY_SECONDS = 3.5
 DETAIL_DELAY_SECONDS = 1.5
@@ -102,6 +103,7 @@ def create_browser_session(playwright):
             "--no-sandbox",
             "--disable-dev-shm-usage",
             "--disable-blink-features=AutomationControlled",
+            "--disable-gpu",
         ],
     )
     context = browser.new_context(
@@ -110,6 +112,7 @@ def create_browser_session(playwright):
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/124.0.0.0 Safari/537.36"
         ),
+        viewport={"width": 1280, "height": 800},
         locale="en-US",
     )
     page = context.new_page()
@@ -125,7 +128,7 @@ def wait_for_challenge_clear(page, timeout_sec: int = CHALLENGE_WAIT_SECONDS) ->
     while time.time() < deadline:
         if not find_challenge_markers(html):
             return html
-        time.sleep(1.5)
+        time.sleep(2.0)
         try:
             html = page.content()
         except Exception as e:
@@ -159,26 +162,19 @@ def click_gate_if_present(page, html: str) -> str:
         except Exception as je:
             log(f"   [DEBUG] JS 클릭도 실패: {je}")
 
-    deadline = time.time() + 15
-    while time.time() < deadline:
-        time.sleep(1.0)
-        try:
-            current_html = page.content()
-        except Exception:
-            continue
-        if not find_challenge_markers(current_html) and not is_gate_page(current_html):
-            break
-
+    time.sleep(2.0)
     try:
         page.wait_for_load_state("domcontentloaded", timeout=15000)
     except PlaywrightTimeoutError:
         pass
 
-    final_html = wait_for_challenge_clear(page, timeout_sec=CHALLENGE_WAIT_SECONDS)
+    final_html = wait_for_challenge_clear(page, timeout_sec=GATE_POST_CLICK_WAIT_SECONDS)
     after_cookies = len(page.context.cookies())
+    markers = find_challenge_markers(final_html)
     log(
         f"   [DEBUG] 확인 통과 후 | url={page.url} | title=\"{get_page_title(final_html)}\" "
-        f"| cookies={before_cookies}->{after_cookies} | len={len(final_html)}"
+        f"| cookies={before_cookies}->{after_cookies} | len={len(final_html)} "
+        f"| markers={markers if markers else 'NONE'}"
     )
     return final_html
 
@@ -228,7 +224,7 @@ def fetch_html_with_retry(
 
         if not markers:
             html = click_gate_if_present(page, html)
-            if wait_selector:
+            if not find_challenge_markers(html) and wait_selector:
                 try:
                     page.wait_for_selector(wait_selector, timeout=8000)
                     html = page.content()
@@ -317,8 +313,7 @@ def run_full_crawler():
                 label="메인",
             )
             if find_challenge_markers(home_html):
-                log("❌ 메인 페이지에서 Cloudflare 챌린지를 통과하지 못했습니다.")
-                return
+                log("⚠️ 메인 페이지에서 챌린지가 남아 있으나 게시판 스캔을 계속 시도합니다.")
 
             total_boards = len(BOARD_LIST)
             for idx, board in enumerate(BOARD_LIST):
