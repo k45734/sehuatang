@@ -15,11 +15,12 @@ RSS_SAVE_PATH = os.path.join(MY_DIR, "rss.xml")
 DB_PATH = os.path.join(MY_DIR, "sehuatang.db")
 BOARD_LIST = ["104", "152", "36", "37", "2", "103"]
 
-CHALLENGE_WAIT_SECONDS = 35
+CHALLENGE_WAIT_SECONDS = 25
 CHALLENGE_MAX_RETRIES = 2
 BOARD_DELAY_SECONDS = 4.0
 DETAIL_DELAY_SECONDS = 1.5
 MAX_ITEMS_PER_BOARD = 15
+SAVE_DEBUG_HTML_ON_EMPTY = True
 
 CHALLENGE_MARKERS = (
     "Just a moment...",
@@ -27,6 +28,11 @@ CHALLENGE_MARKERS = (
     "challenges.cloudflare.com",
     "cf-browser-verification",
 )
+
+
+def log(msg: str):
+    """버퍼링 없이 즉시 콘솔 출력"""
+    print(msg, flush=True)
 
 
 def init_db():
@@ -48,11 +54,11 @@ def init_db():
     columns = [column[1] for column in cur.fetchall()]
 
     if "rss_applied" not in columns:
-        print("🔧 기존 DB 구조를 감지했습니다. rss_applied 컬럼을 추가합니다...")
+        log("🔧 기존 DB 구조를 감지했습니다. rss_applied 컬럼을 추가합니다...")
         try:
             cur.execute("ALTER TABLE torrents ADD COLUMN rss_applied INTEGER DEFAULT 0")
             conn.commit()
-            print("✅ DB 업그레이드 완료 (rss_applied 컬럼 추가).")
+            log("✅ DB 업그레이드 완료 (rss_applied 컬럼 추가).")
         except sqlite3.OperationalError:
             pass
 
@@ -115,7 +121,7 @@ def wait_for_challenge_clear(page, timeout_sec: int = CHALLENGE_WAIT_SECONDS) ->
         try:
             html = page.content()
         except Exception as e:
-            print(f"   [DEBUG] 페이지 본문 조회 중 일시 오류: {e}")
+            log(f"   [DEBUG] 페이지 본문 조회 중 일시 오류: {e}")
 
     return html
 
@@ -134,16 +140,15 @@ def fetch_html_with_retry(
     status_code = None
 
     for attempt in range(0, max_retries + 1):
-        print(f"   [DEBUG] {label} 요청 시도 {attempt + 1}/{max_retries + 1}: {url}")
+        log(f"   [DEBUG] {label} 요청 시도 {attempt + 1}/{max_retries + 1}: {url}")
 
         try:
             if attempt == 0:
                 response = page.goto(url, wait_until="domcontentloaded", timeout=35000)
                 status_code = response.status if response else None
             else:
-                # 2차 시도부터는 새로고침 후 대기, 마지막 시도 직전에는 새 컨텍스트로 전환
                 if attempt == max_retries:
-                    print("   [DEBUG] 챌린지 지속으로 새 브라우저 컨텍스트 재생성...")
+                    log("   [DEBUG] 챌린지 지속으로 새 브라우저 컨텍스트 재생성...")
                     try:
                         context.close()
                         browser.close()
@@ -153,20 +158,20 @@ def fetch_html_with_retry(
                     response = page.goto(url, wait_until="domcontentloaded", timeout=35000)
                     status_code = response.status if response else None
                 else:
-                    print("   [DEBUG] 챌린지 재시도를 위해 페이지 새로고침 수행...")
+                    log("   [DEBUG] 챌린지 재시도를 위해 페이지 새로고침 수행...")
                     response = page.reload(wait_until="domcontentloaded", timeout=35000)
                     status_code = response.status if response else None
         except PlaywrightTimeoutError:
-            print(f"   [DEBUG] 초기 로딩 타임아웃 발생 ({url}), 현재 DOM 상태 확인")
+            log(f"   [DEBUG] 초기 로딩 타임아웃 발생 ({url}), 현재 DOM 상태 확인")
         except Exception as e:
-            print(f"   [DEBUG] 페이지 이동 중 예외 발생: {e}")
+            log(f"   [DEBUG] 페이지 이동 중 예외 발생: {e}")
 
         html = wait_for_challenge_clear(page, timeout_sec=CHALLENGE_WAIT_SECONDS)
         title = get_page_title(html)
         markers = find_challenge_markers(html)
         cookie_count = len(context.cookies())
 
-        print(
+        log(
             f"   [DEBUG] 응답 요약 | status={status_code} | title=\"{title}\" "
             f"| cookies={cookie_count} | markers={markers if markers else 'NONE'}"
         )
@@ -176,17 +181,31 @@ def fetch_html_with_retry(
                 try:
                     page.wait_for_selector(wait_selector, timeout=10000)
                     html = page.content()
-                    print(f"   [DEBUG] 셀렉터 '{wait_selector}' 확인 완료")
+                    log(f"   [DEBUG] 셀렉터 '{wait_selector}' 확인 완료")
                 except PlaywrightTimeoutError:
-                    print(f"   [DEBUG] 셀렉터 '{wait_selector}' 대기 시간 초과 (현재 HTML로 진행)")
+                    log(f"   [DEBUG] 셀렉터 '{wait_selector}' 대기 시간 초과 (현재 HTML로 진행)")
             return html, browser, context, page
 
         if attempt < max_retries:
             backoff = 3.0 + random.uniform(0.5, 2.0)
-            print(f"   [DEBUG] 챌린지 미해제 → {backoff:.1f}초 대기 후 재시도")
+            log(f"   [DEBUG] 챌린지 미해제 → {backoff:.1f}초 대기 후 재시도")
             time.sleep(backoff)
 
     return html, browser, context, page
+
+
+def save_debug_board_html(board: str, html: str, soup: bs):
+    """200 응답이지만 링크가 0개일 때 분석용 HTML 저장 및 요약 출력"""
+    if SAVE_DEBUG_HTML_ON_EMPTY:
+        debug_path = os.path.join(MY_DIR, f"debug_board_{board}.html")
+        with open(debug_path, "w", encoding="utf-8") as f:
+            f.write(html)
+        log(f"   [DEBUG] 디버그 HTML 저장 완료: {debug_path} (길이={len(html)})")
+
+    sample_hrefs = [a.get("href") for a in soup.select("a")[:10]]
+    body_text = re.sub(r"\s+", " ", soup.body.get_text(" ", strip=True))[:250] if soup.body else ""
+    log(f"   [DEBUG] 샘플 링크 10개: {sample_hrefs}")
+    log(f"   [DEBUG] 본문 텍스트 일부: {body_text}")
 
 
 def is_already_crawled(conn, detail_url: str) -> bool:
@@ -223,12 +242,12 @@ def make_rss(items, conn):
         cur.executemany("UPDATE torrents SET rss_applied = 1 WHERE magnet = ?", [(m,) for m in applied_magnets])
         conn.commit()
 
-    print(f"💾 rss.xml 업데이트 완료 (항목 {len(applied_magnets)}개)")
+    log(f"💾 rss.xml 업데이트 완료 (항목 {len(applied_magnets)}개)")
 
 
 def run_full_crawler():
     conn = init_db()
-    print(f"🚀 {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} 크롤링 시작...")
+    log(f"🚀 {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} 크롤링 시작...")
 
     new_count = 0
 
@@ -236,7 +255,7 @@ def run_full_crawler():
         browser, context, page = create_browser_session(p)
 
         try:
-            print("🏠 메인 페이지 초기 접속 및 세션 확보...")
+            log("🏠 메인 페이지 초기 접속 및 세션 확보...")
             home_html, browser, context, page = fetch_html_with_retry(
                 p,
                 browser,
@@ -247,17 +266,18 @@ def run_full_crawler():
                 label="메인",
             )
             if is_challenge_page(home_html):
-                print("❌ 메인 페이지에서 Cloudflare 챌린지를 통과하지 못했습니다.")
+                log("❌ 메인 페이지에서 Cloudflare 챌린지를 통과하지 못했습니다.")
                 return
 
+            total_boards = len(BOARD_LIST)
             for idx, board in enumerate(BOARD_LIST):
                 if idx > 0:
                     delay = BOARD_DELAY_SECONDS + random.uniform(0.5, 2.0)
-                    print(f"⏳ 다음 게시판 이동 전 {delay:.1f}초 대기...")
+                    log(f"⏳ 다음 게시판 이동 전 {delay:.1f}초 대기...")
                     time.sleep(delay)
 
                 board_url = f"{TARGET_DOMAIN}/forum-{board}-1.html"
-                print(f"📂 게시판 {board} 스캔 중...")
+                log(f"📂 게시판 {board} 스캔 중... [{idx + 1}/{total_boards}]")
 
                 try:
                     board_html, browser, context, page = fetch_html_with_retry(
@@ -271,12 +291,16 @@ def run_full_crawler():
                         label=f"게시판 {board}",
                     )
                     if is_challenge_page(board_html):
-                        print(f"⚠️ 게시판 {board} 챌린지 미통과로 건너뜁니다.")
+                        log(f"⚠️ 게시판 {board} 챌린지 미통과로 건너뜁니다.")
                         continue
 
                     soup = bs(board_html, "html.parser")
                     links = soup.select("a.xst")
-                    print(f"   [DEBUG] 게시판 {board} 게시글 링크 {len(links)}개 감지 (상위 {MAX_ITEMS_PER_BOARD}개 확인)")
+                    log(f"   [DEBUG] 게시판 {board} 게시글 링크 {len(links)}개 감지 (상위 {MAX_ITEMS_PER_BOARD}개 확인)")
+
+                    if len(links) == 0:
+                        save_debug_board_html(board, board_html, soup)
+                        continue
 
                     for link in links[:MAX_ITEMS_PER_BOARD]:
                         title = link.get_text(strip=True)
@@ -299,7 +323,7 @@ def run_full_crawler():
                             label=f"상세({board})",
                         )
                         if is_challenge_page(detail_html):
-                            print(f"⚠️ 상세 페이지 챌린지 발생, 스킵: {detail_url}")
+                            log(f"⚠️ 상세 페이지 챌린지 발생, 스킵: {detail_url}")
                             time.sleep(2.0)
                             continue
 
@@ -326,11 +350,11 @@ def run_full_crawler():
                             )
                             if cur.rowcount > 0:
                                 new_count += 1
-                                print(f"   ➕ 신규 추가 [{board}]: {title[:40]}")
+                                log(f"   ➕ 신규 추가 [{board}]: {title[:40]}")
 
                         time.sleep(DETAIL_DELAY_SECONDS + random.uniform(0.2, 0.8))
                 except Exception as e:
-                    print(f"⚠️ 게시판 {board} 처리 중 오류: {e}")
+                    log(f"⚠️ 게시판 {board} 처리 중 오류: {e}")
                     continue
         finally:
             try:
@@ -340,7 +364,7 @@ def run_full_crawler():
                 pass
 
     conn.commit()
-    print(f"📊 신규 데이터 추가: {new_count}개")
+    log(f"📊 신규 데이터 추가: {new_count}개")
 
     balanced_items = []
     cur = conn.cursor()

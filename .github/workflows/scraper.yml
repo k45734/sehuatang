@@ -32,7 +32,15 @@ jobs:
 
       - name: 크롤러 스크립트 실행
         run: python sehuatang.py
-
+        
+      - name: 디버그 HTML 아티팩트 업로드
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-html
+          path: debug_board_*.html
+          if-no-files-found: ignore
+          
       - name: 변경된 파일(rss.xml, sehuatang.db) 자동 커밋 및 푸시
         run: |
           git config --global user.name "github-actions[bot]"
