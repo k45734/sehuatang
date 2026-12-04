@@ -1,0 +1,62 @@
+name: Browser Challenge Test
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: "테스트할 브라우저 버전 (camoufox / seleniumbase / both)"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - camoufox
+          - seleniumbase
+
+jobs:
+  test-camoufox:
+    if: ${{ inputs.target == 'camoufox' || inputs.target == 'both' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 레포지토리 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Python 설정
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Camoufox 설치 및 브라우저 다운로드
+        run: |
+          python -m pip install --upgrade pip
+          pip install "camoufox[geoip]"
+          python -m camoufox fetch
+
+      - name: Camoufox 테스트 실행
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: python -u test_camoufox.py
+
+  test-seleniumbase:
+    if: ${{ inputs.target == 'seleniumbase' || inputs.target == 'both' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 레포지토리 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Python 및 Chrome 설정
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: SeleniumBase 설치
+        run: |
+          python -m pip install --upgrade pip
+          pip install seleniumbase
+
+      - name: SeleniumBase UC 테스트 실행
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: python -u test_seleniumbase_uc.py
