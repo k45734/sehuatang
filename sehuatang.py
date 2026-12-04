@@ -210,6 +210,7 @@ def run_full_crawler():
         try:
             res = scraper.get(f"{TARGET_DOMAIN}/forum-{board}-1.html")
             soup = bs(res.text, 'html.parser')
+            print(soup)
             links = soup.select("a.xst")
             
             for link in links[:15]:
