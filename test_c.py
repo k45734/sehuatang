@@ -1,30 +1,551 @@
+#-*- coding: utf-8 -*-
+import os
+import sqlite3
+import logging
+import asyncio
+import base64
+import argparse
+import re
+import random
+import json
+import zlib
+from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup as bs
 from seleniumbase import SB
+from telegram import Bot
 
-URL = "https://014.toonkor.net"
+# [1. 설정]
+if os.name == 'nt':
+    BASE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+else:
+    BASE_DIR = "/data"
 
-with SB(uc=True, headless=False) as sb:
-    sb.open(URL)
-    sb.sleep(3)  # 리다이렉트나 동적 렌더링 대기
+CONFIG = {
+    "TELEGRAM_TOKEN": '1017461760:AAFE3SMHoQrKS4Fany8AW6NbSUjrEF-bR1U',
+    "BASE_DIR": BASE_DIR,
+    "DEFAULT_URL": "https://014.toonkor.net",
+    "SEARCH_PATH": "/bbs/search.php?sfl=wr_subject||wr_content&stx="
+}
 
-    print("현재 URL:", sb.get_current_url())
-    print("페이지 제목:", sb.get_title())
 
-    html = sb.get_page_source()
-    soup = bs(html, "html.parser")
+def setup_logging(name):
+    log_dir = os.path.join(CONFIG["BASE_DIR"], "log")
+    os.makedirs(log_dir, exist_ok=True)
 
-    items = (
-        soup.select("li.section-item")
-        or soup.select(".media-body")
-        or soup.select(".list-item")
-    )
-    print(f"찾은 항목 수: {len(items)}")
+    logger = logging.getLogger(name)
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    if logger.handlers:
+        logger.handlers.clear()
 
-    for idx, item in enumerate(items, start=1):
-        a_tag = item.select_one("a")
-        if not a_tag:
-            continue
+    formatter = logging.Formatter('[%(asctime)s] [%(levelname)s] %(message)s', '%Y-%m-%d %H:%M:%S')
 
-        title = a_tag.get_text(strip=True)
-        href = a_tag.get("href", "")
-        print(f"[{idx}] {title} -> {href}")
+    sh = logging.StreamHandler()
+    sh.setFormatter(formatter)
+    logger.addHandler(sh)
+
+    log_file = os.path.join(log_dir, f"{name}.log")
+    fh = logging.FileHandler(log_file, encoding='utf-8')
+    fh.setFormatter(formatter)
+    logger.addHandler(fh)
+
+    return logger
+
+
+class WebtoonManager:
+    def __init__(self, gbun=None, tel_targets=None):
+        self.gbun = gbun
+        self.tel_targets = tel_targets if tel_targets else []
+
+        self.logger = setup_logging(gbun if gbun else "alim_service")
+
+        self.config_file = os.path.join(CONFIG["BASE_DIR"], "site_config.json")
+        self.cookie_file = os.path.join(CONFIG["BASE_DIR"], f"webtoon_cookie_{gbun}.json")
+        self.base_url = None
+
+        if self.gbun:
+            db_dir = os.path.join(CONFIG["BASE_DIR"], "db")
+            os.makedirs(db_dir, exist_ok=True)
+            self.db_path = os.path.join(db_dir, f"webtoonserver_{self.gbun}.db")
+            self._init_db()
+
+    def _sb_kwargs(self):
+        # 서버/Docker 등 GUI 없는 환경이면 xvfb=True 또는 headless 설정을 환경에 맞게 조정하세요.
+        is_linux = os.name != 'nt'
+        return {
+            "uc": True,
+            "headless": False,
+            "xvfb": is_linux,
+        }
+
+    def _fetch_page_sync(self, url, wait_sec=3.0):
+        saved_cookies = self.load_cookies()
+        with SB(**self._sb_kwargs()) as sb:
+            sb.uc_open_with_reconnect(url, reconnect_time=4)
+            sb.sleep(wait_sec)
+
+            if saved_cookies:
+                current_host = urlparse(sb.get_current_url()).hostname or ""
+                for name, value in saved_cookies.items():
+                    if name.startswith("_"):
+                        continue
+                    try:
+                        sb.driver.add_cookie({"name": name, "value": str(value)})
+                    except Exception:
+                        pass
+                if current_host:
+                    sb.sleep(1.0)
+
+            current_url = sb.get_current_url()
+            html = sb.get_page_source()
+
+            try:
+                raw_cookies = sb.driver.get_cookies()
+                cookie_dict = {c["name"]: c["value"] for c in raw_cookies if "name" in c and "value" in c}
+                ua = sb.execute_script("return navigator.userAgent;")
+                if ua:
+                    cookie_dict["_user_agent"] = ua
+                if cookie_dict:
+                    self.save_cookies(cookie_dict)
+            except Exception as e:
+                self.logger.debug(f"쿠키 수집 스킵: {e}")
+
+            return current_url, html
+
+    async def initialize(self):
+        """프로그램 시작 시 딱 한 번만 호출"""
+        if not self.gbun and self.tel_targets:
+            return
+        if not self.base_url:
+            self.base_url = await self.init_base_url()
+            self.logger.info(f"초기 URL 설정 완료: {self.base_url}")
+
+    async def init_base_url(self):
+        """저장된 URL을 불러오거나, 차단 시 다음 URL을 찾아내어 저장합니다."""
+        saved_url = CONFIG.get("DEFAULT_URL", "https://toonkor0.org")
+        if os.path.exists(self.config_file):
+            try:
+                with open(self.config_file, 'r', encoding='utf-8') as f:
+                    saved_url = json.load(f).get("latest_url", saved_url)
+            except Exception:
+                pass
+
+        valid_url = await asyncio.to_thread(self.check_url_sync, saved_url)
+
+        if not valid_url:
+            self.logger.warning("기본 URL 차단됨. 다음 주소 탐색 시작.")
+            match = re.search(r'tkor(\d+)', saved_url)
+            base_num = int(match.group(1)) if match else 116
+            for i in range(1, 5):
+                next_url = saved_url.replace(f"tkor{base_num}", f"tkor{base_num + i}")
+                valid_url = await asyncio.to_thread(self.check_url_sync, next_url)
+                if valid_url:
+                    break
+
+        final_url = valid_url if valid_url else saved_url
+        self.save_config(final_url)
+        return final_url
+
+    def check_url_sync(self, url):
+        """SeleniumBase로 접속하여 도메인 리다이렉트 및 사이트 유효성을 검증합니다."""
+        parsed = urlparse(url)
+        domain_only = f"{parsed.scheme}://{parsed.netloc}"
+
+        try:
+            current_url_str, html = self._fetch_page_sync(domain_only, wait_sec=3.0)
+            current_parsed = urlparse(current_url_str)
+            current_domain = f"{current_parsed.scheme}://{current_parsed.netloc}"
+
+            if html and "웹툰" in html:
+                if current_domain != domain_only:
+                    self.logger.info(f"[*] 리다이렉트 감지: {domain_only} -> {current_domain}")
+                self.save_config(current_domain)
+                self.base_url = current_domain
+                return current_domain
+        except Exception as e:
+            self.logger.warning(f"SeleniumBase 접속 실패 ({domain_only}): {e}")
+
+        return None
+
+    def get_html(self, url, timeout=120):
+        """SeleniumBase를 통해 페이지 HTML을 가져옵니다."""
+        try:
+            wait_sec = random.uniform(2.0, 4.0)
+            _, html = self._fetch_page_sync(url, wait_sec=wait_sec)
+            if html and len(html) > 1000:
+                return html
+            self.logger.warning(f"수신된 HTML이 짧거나 유효하지 않습니다: {url}")
+        except Exception as e:
+            self.logger.error(f"SeleniumBase 페이지 로드 에러 ({url}): {e}")
+
+        return None
+
+    def save_config(self, url):
+        """도메인 부분만 추출하여 저장합니다."""
+        parsed = urlparse(url)
+        base_url = f"{parsed.scheme}://{parsed.netloc}"
+
+        config_data = {}
+        if os.path.exists(self.config_file):
+            try:
+                with open(self.config_file, 'r', encoding='utf-8') as f:
+                    config_data = json.load(f)
+            except Exception:
+                pass
+
+        config_data["latest_url"] = base_url
+
+        try:
+            with open(self.config_file, 'w', encoding='utf-8') as f:
+                json.dump(config_data, f, indent=4)
+            self.logger.info(f"설정 저장 완료: {base_url}")
+        except Exception as e:
+            self.logger.error(f"❌ 설정 저장 실패: {e}")
+
+    def save_cookies(self, cookie_dict):
+        """브라우저 쿠키와 UA를 파일로 저장합니다."""
+        try:
+            with open(self.cookie_file, 'w', encoding='utf-8') as f:
+                json.dump(cookie_dict, f, indent=4, ensure_ascii=False)
+            self.logger.info("✅ 쿠키 파일 저장 완료")
+        except Exception as e:
+            self.logger.error(f"❌ 쿠키 저장 실패: {e}")
+
+    def load_cookies(self):
+        """저장된 쿠키 파일을 읽어옵니다."""
+        if os.path.exists(self.cookie_file):
+            try:
+                with open(self.cookie_file, 'r', encoding='utf-8') as f:
+                    return json.load(f)
+            except Exception as e:
+                self.logger.error(f"❌ 쿠키 로드 실패: {e}")
+        return None
+
+    def _init_db(self):
+        with sqlite3.connect(self.db_path) as conn:
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS TARGET_LIST "
+                "(TITLE TEXT, URL TEXT UNIQUE, MYTOON TEXT, IS_CRAWLED INTEGER DEFAULT 0, IS_ADULT INTEGER DEFAULT 0)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS TOON "
+                "(TITLE TEXT, SUBTITLE TEXT, SITE TEXT, URL TEXT, IMAGE TEXT, IMG_NUM TEXT, COMPLETE TEXT, TOTAL_COUNT INTEGER, "
+                "PRIMARY KEY (TITLE, SUBTITLE, IMG_NUM))"
+            )
+            conn.commit()
+
+    async def send_to_channel(self, data_list, channel_id):
+        bot = Bot(token=CONFIG["TELEGRAM_TOKEN"])
+        chunk_size = 30
+        chunks = [data_list[i:i + chunk_size] for i in range(0, len(data_list), chunk_size)]
+
+        self.logger.info(f"텔레그램 전송 시작: 총 {len(data_list)}개 항목 ({len(chunks)}개 청크로 분할)")
+
+        for idx, chunk in enumerate(chunks, 1):
+            json_str = json.dumps(chunk)
+            compressed = zlib.compress(json_str.encode('utf-8'), level=9)
+            b64_data = base64.b64encode(compressed).decode()
+            try:
+                await bot.send_message(chat_id=channel_id, text=f"DATA_Z:{b64_data}")
+                self.logger.info(f"-> 텔레그램 청크 {idx}/{len(chunks)} 전송 성공")
+                await asyncio.sleep(3.5)
+            except Exception as e:
+                self.logger.error(f"-> 텔레그램 청크 {idx}/{len(chunks)} 전송 실패: {e}")
+
+    async def run_alim(self, target_title=None, target_subtitle=None):
+        TARGET_CHANNEL = "@webtoon_db"
+        target_episodes = []
+        for target in self.tel_targets:
+            db_p = os.path.join(CONFIG["BASE_DIR"], "db", f"webtoonserver_{target}.db")
+            if not os.path.exists(db_p):
+                continue
+            with sqlite3.connect(db_p) as conn:
+                query = "SELECT TITLE, SUBTITLE, TOTAL_COUNT, COUNT(IMG_NUM) FROM TOON WHERE COMPLETE = 'False' "
+                params = []
+                if target_title:
+                    query += " AND TITLE LIKE ? "
+                    params.append(f"%{target_title}%")
+                if target_subtitle:
+                    query += " AND SUBTITLE LIKE ? "
+                    params.append(f"%{target_subtitle}%")
+                query += " GROUP BY TITLE, SUBTITLE HAVING COUNT(IMG_NUM) >= TOTAL_COUNT"
+                res = conn.execute(query, params).fetchall()
+                for r in res:
+                    target_episodes.append({'title': r[0], 'subtitle': r[1], 'db_path': db_p, 'type': target})
+
+        if not target_episodes:
+            self.logger.info("알림 전송 대상 에피소드가 없습니다.")
+            return
+
+        for ep in target_episodes:
+            self.logger.info(f"알림 대상 처리 중: [{ep['type']}] {ep['title']} - {ep['subtitle']}")
+            with sqlite3.connect(ep['db_path']) as conn:
+                rows = conn.execute(
+                    """
+                    SELECT TITLE, SUBTITLE, IMAGE, IMG_NUM, TOTAL_COUNT
+                    FROM TOON
+                    WHERE TITLE=? AND SUBTITLE=?
+                    ORDER BY CAST(IMG_NUM AS INTEGER) ASC
+                    """,
+                    (ep['title'], ep['subtitle'])
+                ).fetchall()
+
+                b64_list = []
+                for r in rows:
+                    item_list = [None] * 9
+                    item_list[0] = r[0]
+                    item_list[1] = r[1]
+                    item_list[2] = r[2]
+                    item_list[3] = r[3]
+                    item_list[4] = r[4]
+                    item_list[8] = ep['type']
+                    b64_list.append(item_list)
+
+                await self.send_to_channel(b64_list, TARGET_CHANNEL)
+
+    async def run_crawling(self, target_title=None, target_sub=None):
+        original_db_path = getattr(self, 'db_path', None)
+
+        with sqlite3.connect(self.db_path, timeout=20) as conn:
+            # 1. 검색 방식 수집
+            if target_title:
+                url = self.base_url + CONFIG['SEARCH_PATH'] + target_title
+                await asyncio.sleep(random.uniform(5.0, 12.0))
+                res = await asyncio.to_thread(self.get_html, url, 120)
+
+                if res is None:
+                    self.logger.error("데이터 수집 실패")
+                    return
+
+                soup = bs(res, "html.parser")
+                items = soup.select('li.section-item') or soup.select('.media-body') or soup.select('.list-item')
+
+                for item in items:
+                    a_tag = item.select_one('a')
+                    if not a_tag:
+                        continue
+                    title, href = a_tag.get_text(strip=True), a_tag.get('href', '')
+                    if target_title and target_title not in title:
+                        continue
+                    is_adult = 1 if item.select_one('.toon-adult') else 0
+                    conn.execute(
+                        "INSERT OR IGNORE INTO TARGET_LIST (TITLE, URL, MYTOON, IS_ADULT) VALUES (?, ?, ?, ?)",
+                        (title, href, "WEB", is_adult)
+                    )
+                conn.commit()
+
+            # 2. 요일별 + 페이지별 전체 수집
+            else:
+                for wt_day in range(7):
+                    self.logger.info(f"=== [요일 진입: wt_day={wt_day}] 크롤링 시작 ===")
+                    page = 2
+
+                    while True:
+                        api_path = f"/skin/board/bt_webtoon/day.rows.php?wt_day={wt_day}&page={page}&fil=%EC%B5%9C%EC%8B%A0&bo_table=wtoon"
+                        url = urljoin(self.base_url, api_path)
+
+                        await asyncio.sleep(random.uniform(2.0, 5.0))
+                        res = await asyncio.to_thread(self.get_html, url, 120)
+
+                        if res is None:
+                            self.logger.error(f"데이터 수집 실패 (day: {wt_day}, page: {page})")
+                            break
+
+                        soup = bs(res, "html.parser")
+                        items = soup.select('li.section-item') or soup.select('.media-body') or soup.select('.list-item') or soup.select('li')
+
+                        if not items:
+                            self.logger.info(f"-> [요일 {wt_day}] 페이지 {page}: 목록 없음. 다음 요일로 이동합니다.")
+                            break
+
+                        self.logger.info(f"--- [요일: {wt_day}, 페이지: {page}] {len(items)}개 항목 발견 ---")
+
+                        for item in items:
+                            a_tag = item.select_one('a')
+                            if not a_tag:
+                                continue
+                            title, href = a_tag.get_text(strip=True), a_tag.get('href', '')
+                            is_adult = 1 if item.select_one('.toon-adult') else 0
+                            conn.execute(
+                                "INSERT OR IGNORE INTO TARGET_LIST (TITLE, URL, MYTOON, IS_ADULT) VALUES (?, ?, ?, ?)",
+                                (title, href, "WEB", is_adult)
+                            )
+                        conn.commit()
+
+                        page += 1
+
+            # 3. 타겟 목록 조회
+            query = "SELECT TITLE, URL, MYTOON, IS_ADULT FROM TARGET_LIST WHERE IS_CRAWLED = 0"
+            if self.gbun:
+                t_val = 1 if self.gbun == 'adult' else 0
+                query += f" AND IS_ADULT = {t_val}"
+            if target_title:
+                query += f" AND TITLE LIKE '%{target_title}%'"
+
+            targets = conn.execute(query).fetchall()
+            self.logger.info(f"=== 총 크롤링 대상 작품 수: {len(targets)}개 ===")
+
+        # 4. 작품별 크롤링
+        for t_title, t_url, t_site, is_adult in targets:
+            if self.gbun:
+                target_db = self.db_path
+            else:
+                target_gbun = "adult" if is_adult == 1 else "normal"
+                target_db = os.path.join(CONFIG["BASE_DIR"], "db", f"webtoonserver_{target_gbun}.db")
+
+            with sqlite3.connect(target_db, timeout=20) as conn:
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS TARGET_LIST "
+                    "(TITLE TEXT PRIMARY KEY, URL TEXT, MYTOON TEXT, IS_ADULT INTEGER, IS_CRAWLED INTEGER DEFAULT 0)"
+                )
+                conn.execute(
+                    "CREATE TABLE IF NOT EXISTS TOON "
+                    "(TITLE TEXT, EP_NAME TEXT, SITE TEXT, PATH TEXT, IMAGE TEXT, NUM TEXT, COMPLETE TEXT, TOTAL INTEGER)"
+                )
+
+                self.logger.info(f"--- [작품 진입: {t_title}] DB: {os.path.basename(target_db)}")
+                await asyncio.sleep(random.uniform(5.0, 12.0))
+
+                detail_url = urljoin(self.base_url, t_url)
+                det_res = await asyncio.to_thread(self.get_html, detail_url, 120)
+                if det_res is None:
+                    self.logger.warning(f"상세 페이지를 불러오지 못해 건너뜁니다: {t_title} ({detail_url})")
+                    continue
+
+                det_soup = bs(det_res, "html.parser")
+
+                all_elements = det_soup.find_all(attrs={"data-role": True})
+                ep_dict = {}
+                for el in all_elements:
+                    path = el.get('data-role')
+                    if not path or not path.endswith('.html'):
+                        continue
+
+                    name_candidates = [el.get('alt'), el.get('title'), el.get_text(strip=True)]
+                    if el.parent:
+                        name_candidates.append(el.parent.get('alt'))
+                        name_candidates.append(el.parent.get_text(strip=True))
+
+                    valid_names = [n for n in name_candidates if n and not re.match(r'^\d{4}-\d{2}-\d{2}$', n) and len(n) > 1]
+                    best_name = max(valid_names, key=len) if valid_names else ""
+
+                    if path not in ep_dict or len(best_name) > len(ep_dict[path]):
+                        ep_dict[path] = best_name
+
+                final_list = []
+                for p, n in ep_dict.items():
+                    if not n:
+                        n = os.path.basename(p).replace('.html', '').replace('_', ' ')
+                    final_list.append({'path': p, 'name': n})
+
+                def sort_key(item):
+                    nums = re.findall(r'\d+', item['name'])
+                    return int(nums[0]) if nums else 9999
+
+                try:
+                    final_list.sort(key=sort_key)
+                except Exception:
+                    final_list = final_list[::-1]
+
+                if not final_list:
+                    continue
+
+                for ep_info in final_list:
+                    ep_path = ep_info['path']
+                    raw_name = ep_info['name']
+
+                    match_ep = re.search(r'(\d+부\s*\d+화|\d+화)', raw_name)
+                    try:
+                        if match_ep:
+                            ep_name = match_ep.group(1)
+                        else:
+                            clean_name = re.sub(r'\d{4}-\d{2}-\d{2}.*$', '', str(raw_name)).strip()
+                            if t_title and t_title in clean_name:
+                                clean_name = clean_name.replace(t_title, "").strip()
+                            ep_name = clean_name if clean_name else "1화"
+                    except Exception as e:
+                        self.logger.error(f"회차 추출 중 에러 발생: {e}, raw_name: {raw_name}")
+                        continue
+
+                    if target_sub and target_sub not in ep_name:
+                        continue
+
+                    await asyncio.sleep(random.uniform(5.0, 12.0))
+                    ep_url = urljoin(self.base_url, ep_path)
+                    img_res = await asyncio.to_thread(self.get_html, ep_url, 120)
+                    if not img_res:
+                        self.logger.error(f"데이터를 받지 못해 해당 회차를 건너뜁니다: {ep_url}")
+                        continue
+
+                    actual_data = []
+                    match = re.search(r"var\s+toon_img\s*=\s*'([^']+)'", img_res)
+
+                    if match:
+                        b64_str = match.group(1)
+                        decoded_html = base64.b64decode(b64_str).decode('utf-8', errors='ignore')
+                        img_soup = bs(decoded_html, "html.parser")
+                        imgs = img_soup.find_all("img")
+
+                        for img in imgs:
+                            src = img.get('src')
+                            if src:
+                                alt_str = img.get('alt', '')
+                                num_match = re.search(r'이미지\s*(\d+)', alt_str)
+                                actual_data.append({
+                                    'src': src if src.startswith('http') else urljoin(self.base_url, src),
+                                    'num': num_match.group(1).zfill(3) if num_match else None
+                                })
+
+                    if not actual_data:
+                        continue
+
+                    for idx, d in enumerate(actual_data):
+                        num = d['num'] if d['num'] else str(idx + 1).zfill(3)
+                        conn.execute(
+                            "INSERT INTO TOON VALUES (?,?,?,?,?,?,?,?) "
+                            "ON CONFLICT DO UPDATE SET IMAGE=EXCLUDED.IMAGE, COMPLETE='False'",
+                            (t_title, ep_name, t_site, ep_path, d['src'], num, 'False', len(actual_data))
+                        )
+                    conn.commit()
+                    self.logger.info(f"    └ {ep_name} ({len(actual_data)}장) 저장 완료")
+                    await asyncio.sleep(random.uniform(1.2, 1.8))
+
+                if not target_title:
+                    conn.execute("UPDATE TARGET_LIST SET IS_CRAWLED = 1 WHERE URL = ?", (t_url,))
+                    conn.commit()
+
+        if original_db_path:
+            self.db_path = original_db_path
+
+
+async def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--gbun', help='adult/normal')
+    parser.add_argument('--title', help='제목')
+    parser.add_argument('--sub', help='회차')
+    parser.add_argument('--tel_msg', help='대상')
+    args = parser.parse_args()
+
+    if args.gbun:
+        gbun_list = args.gbun.split(',')
+        for g in gbun_list:
+            g = g.strip()
+            print(f"[*] {g} 모드 크롤링 시작")
+            mgr = WebtoonManager(gbun=g, tel_targets=[])
+            await mgr.initialize()
+            await mgr.run_crawling(target_title=args.title, target_sub=args.sub)
+
+    if args.tel_msg:
+        print("[*] 텔레그램 알림 전송 시작")
+        mgr_alim = WebtoonManager(tel_targets=args.tel_msg.split(','))
+        await mgr_alim.run_alim(target_title=args.title, target_subtitle=args.sub)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+```[cite: 1]
+
+### 운영 팁
+
+* **요청마다 새 브라우저 창을 여는 구조:** 현재 `_fetch_page_sync`는 호출할 때마다 `with SB(...)`로 세션을 열고 닫습니다. 처음에는 안정적이지만 대상 회차가 많아지면 속도가 느려질 수 있으므로, 실제 운영 시에는 크롤링 시작부터 끝까지 하나의 `SB` 세션을 유지하는 구조로 발전시키는 것이 좋습니다.
+* **초기 도메인 설정:** `DEFAULT_URL`이나 `site_config.json`에 대상 주소(예: `[https://014.toonkor.net](https://014.toonkor.net)` 또는 최신 도메인)를 맞춰 두고 먼저 소규모 `--title` 검색으로 테스트해 보시기 바랍니다[cite: 1].
