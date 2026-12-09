@@ -90,7 +90,7 @@ jobs:
         run: python -u test_f.py
 
   test-c:
-    if: ${{ inputs.target == 'f' || inputs.target == 'all' }}
+    if: ${{ inputs.target == 'c' || inputs.target == 'all' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
