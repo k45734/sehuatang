@@ -102,15 +102,35 @@ jobs:
         with:
           python-version: "3.10"
 
-      - name: 의존성 설치
+      - name: Xvfb 시스템 패키지 설치
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xvfb
+
+      - name: 의존성 및 SeleniumBase 설치
         run: |
           python -m pip install --upgrade pip
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
-      - name: SeleniumBase 설치
-        run: |
-          python -m pip install --upgrade pip
           pip install seleniumbase
+
+      - name: 데이터 디렉터리 권한 준비
+        run: |
+          sudo mkdir -p /data/db /data/log
+          sudo chown -R "$USER":"$USER" /data
+
       - name: test_c.py 실행
         env:
           PYTHONUNBUFFERED: "1"
-        run: python -u test_c.py
+        run: python -u test_c.py --gbun adult
+
+      - name: DB, 로그, JSON 파일 업로드
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: webtoon-c-outputs
+          path: |
+            /data/**/*.db
+            /data/**/*.log
+            /data/**/*.json
+          if-no-files-found: warn
+          retention-days: 7
