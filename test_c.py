@@ -543,9 +543,3 @@ async def main():
 
 if __name__ == "__main__":
     asyncio.run(main())
-```[cite: 1]
-
-### 운영 팁
-
-* **요청마다 새 브라우저 창을 여는 구조:** 현재 `_fetch_page_sync`는 호출할 때마다 `with SB(...)`로 세션을 열고 닫습니다. 처음에는 안정적이지만 대상 회차가 많아지면 속도가 느려질 수 있으므로, 실제 운영 시에는 크롤링 시작부터 끝까지 하나의 `SB` 세션을 유지하는 구조로 발전시키는 것이 좋습니다.
-* **초기 도메인 설정:** `DEFAULT_URL`이나 `site_config.json`에 대상 주소(예: `[https://014.toonkor.net](https://014.toonkor.net)` 또는 최신 도메인)를 맞춰 두고 먼저 소규모 `--title` 검색으로 테스트해 보시기 바랍니다[cite: 1].
