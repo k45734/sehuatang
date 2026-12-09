@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: "테스트할 브라우저/스크립트 (all / camoufox / seleniumbase / f)"
+        description: "테스트할 브라우저/스크립트 (all / camoufox / seleniumbase / f / c)"
         required: true
         default: "all"
         type: choice
@@ -13,6 +13,7 @@ on:
           - camoufox
           - seleniumbase
           - f
+          - c
 
 jobs:
   test-camoufox:
@@ -87,3 +88,29 @@ jobs:
         env:
           PYTHONUNBUFFERED: "1"
         run: python -u test_f.py
+
+  test-c:
+    if: ${{ inputs.target == 'f' || inputs.target == 'all' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: 레포지토리 체크아웃
+        uses: actions/checkout@v4
+
+      - name: Python 설정
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: 의존성 설치
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+      - name: SeleniumBase 설치
+        run: |
+          python -m pip install --upgrade pip
+          pip install seleniumbase
+      - name: test_c.py 실행
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: python -u test_c.py
