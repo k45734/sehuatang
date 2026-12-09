@@ -14,6 +14,9 @@ on:
           - seleniumbase
           - f
           - c
+  schedule:
+    # 예시: 매 30분마다 실행 (UTC 기준이므로 KST도 매시 00분, 30분에 동일하게 실행)
+    - cron: "*/30 * * * *"
 
 jobs:
   test-camoufox:
@@ -90,9 +93,8 @@ jobs:
         run: python -u test_f.py
 
   test-c:
-    if: ${{ inputs.target == 'c' || inputs.target == 'all' }}
+    if: ${{ github.event_name == 'schedule' || inputs.target == 'c' || inputs.target == 'all' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 10
     steps:
       - name: 레포지토리 체크아웃
         uses: actions/checkout@v4
