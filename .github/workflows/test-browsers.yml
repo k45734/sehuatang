@@ -1,5 +1,12 @@
 name: Browser Challenge Test
 
+permissions:
+  contents: write
+
+concurrency:
+  group: browser-challenge-${{ github.ref }}
+  cancel-in-progress: false
+
 on:
   workflow_dispatch:
     inputs:
@@ -116,34 +123,37 @@ jobs:
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
           pip install seleniumbase python-telegram-bot
 
-      - name: 데이터 디렉터리 권한 준비
+      - name: 데이터 디렉터리 권한 준비 및 이전 파일 복원
         run: |
           sudo mkdir -p /data/db /data/log
           sudo chown -R "$USER":"$USER" /data
-
-      - name: 이전 DB, 로그, JSON 파일 다운로드 (adult)
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: webtoon-c-adult
-          path: /data
+          cp -f data/db/*.db /data/db/ 2>/dev/null || true
+          cp -f data/log/*.log /data/log/ 2>/dev/null || true
+          cp -f data/*.json /data/ 2>/dev/null || true
 
       - name: test_c.py 실행 (adult)
         env:
           PYTHONUNBUFFERED: "1"
         run: python -u test_c.py --gbun adult
 
-      - name: DB, 로그, JSON 파일 업로드 (adult)
+      - name: 변경된 파일(DB, JSON, 로그) 자동 커밋 및 푸시 (adult)
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: webtoon-c-adult
-          path: |
-            /data/**/*.db
-            /data/**/*.log
-            /data/**/*.json
-          if-no-files-found: warn
-          retention-days: 7
+        run: |
+          mkdir -p data/db data/log
+          cp -f /data/db/*.db data/db/ 2>/dev/null || true
+          cp -f /data/log/*.log data/log/ 2>/dev/null || true
+          cp -f /data/*.json data/ 2>/dev/null || true
+
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add data/db/*.db data/*.json data/log/*.log || true
+
+          if ! git diff --staged --quiet; then
+            git commit -m "Auto: Update adult DB, JSON, and log [skip ci]"
+            git pull --rebase origin "${{ github.ref_name }}" || true
+            git push
+          fi
 
   test-d:
     needs: test-c
@@ -169,31 +179,34 @@ jobs:
           if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
           pip install seleniumbase python-telegram-bot
 
-      - name: 데이터 디렉터리 권한 준비
+      - name: 데이터 디렉터리 권한 준비 및 이전 파일 복원
         run: |
           sudo mkdir -p /data/db /data/log
           sudo chown -R "$USER":"$USER" /data
-
-      - name: 이전 DB, 로그, JSON 파일 다운로드 (normal)
-        continue-on-error: true
-        uses: actions/download-artifact@v4
-        with:
-          name: webtoon-d-normal
-          path: /data
+          cp -f data/db/*.db /data/db/ 2>/dev/null || true
+          cp -f data/log/*.log /data/log/ 2>/dev/null || true
+          cp -f data/*.json /data/ 2>/dev/null || true
 
       - name: test_c.py 실행 (normal)
         env:
           PYTHONUNBUFFERED: "1"
         run: python -u test_c.py --gbun normal
 
-      - name: DB, 로그, JSON 파일 업로드 (normal)
+      - name: 변경된 파일(DB, JSON, 로그) 자동 커밋 및 푸시 (normal)
         if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: webtoon-d-normal
-          path: |
-            /data/**/*.db
-            /data/**/*.log
-            /data/**/*.json
-          if-no-files-found: warn
-          retention-days: 7
+        run: |
+          mkdir -p data/db data/log
+          cp -f /data/db/*.db data/db/ 2>/dev/null || true
+          cp -f /data/log/*.log data/log/ 2>/dev/null || true
+          cp -f /data/*.json data/ 2>/dev/null || true
+
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+          git add data/db/*.db data/*.json data/log/*.log || true
+
+          if ! git diff --staged --quiet; then
+            git commit -m "Auto: Update normal DB, JSON, and log [skip ci]"
+            git pull --rebase origin "${{ github.ref_name }}" || true
+            git push
+          fi
