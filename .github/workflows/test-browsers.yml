@@ -121,23 +121,23 @@ jobs:
           sudo mkdir -p /data/db /data/log
           sudo chown -R "$USER":"$USER" /data
 
-      - name: 이전 DB, 로그, JSON 파일 다운로드
+      - name: 이전 DB, 로그, JSON 파일 다운로드 (adult)
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          name: webtoon-c-outputs
+          name: webtoon-c-adult
           path: /data
 
-      - name: test_c.py 실행
+      - name: test_c.py 실행 (adult)
         env:
           PYTHONUNBUFFERED: "1"
         run: python -u test_c.py --gbun adult
 
-      - name: DB, 로그, JSON 파일 업로드
+      - name: DB, 로그, JSON 파일 업로드 (adult)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: webtoon-c-outputs
+          name: webtoon-c-adult
           path: |
             /data/**/*.db
             /data/**/*.log
@@ -146,7 +146,8 @@ jobs:
           retention-days: 7
 
   test-d:
-    if: ${{ github.event_name == 'schedule' || inputs.target == 'd' || inputs.target == 'all' }}
+    needs: test-c
+    if: ${{ always() && !cancelled() && (github.event_name == 'schedule' || inputs.target == 'd' || inputs.target == 'all') }}
     runs-on: ubuntu-latest
     steps:
       - name: 레포지토리 체크아웃
@@ -173,23 +174,23 @@ jobs:
           sudo mkdir -p /data/db /data/log
           sudo chown -R "$USER":"$USER" /data
 
-      - name: 이전 DB, 로그, JSON 파일 다운로드
+      - name: 이전 DB, 로그, JSON 파일 다운로드 (normal)
         continue-on-error: true
         uses: actions/download-artifact@v4
         with:
-          name: webtoon-c-outputs
+          name: webtoon-d-normal
           path: /data
 
-      - name: test_c.py 실행
+      - name: test_c.py 실행 (normal)
         env:
           PYTHONUNBUFFERED: "1"
         run: python -u test_c.py --gbun normal
 
-      - name: DB, 로그, JSON 파일 업로드
+      - name: DB, 로그, JSON 파일 업로드 (normal)
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: webtoon-c-outputs
+          name: webtoon-d-normal
           path: |
             /data/**/*.db
             /data/**/*.log
