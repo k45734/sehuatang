@@ -18,6 +18,8 @@ BOARD_LIST = ["104", "152", "36", "37", "2", "103"]
 BOARD_DELAY_SECONDS = 3.0
 DETAIL_DELAY_SECONDS = 1.5
 MAX_ITEMS_PER_BOARD = 15
+MAIN_MAX_ATTEMPTS = 3
+READY_MAX_WAIT_SECONDS = 35.0
 
 GATE_MARKERS = (
     "确认访问",
@@ -89,7 +91,7 @@ def is_challenge_page(html: str) -> bool:
     return any(m in html for m in CHALLENGE_MARKERS)
 
 
-def wait_until_ready(sb, max_wait: float = 20.0) -> str:
+def wait_until_ready(sb, max_wait: float = READY_MAX_WAIT_SECONDS) -> str:
     """챌린지 및 중간 확인 화면이 사라질 때까지 대기 후 HTML 반환"""
     deadline = time.time() + max_wait
     html = sb.get_page_source()
@@ -107,7 +109,7 @@ def wait_until_ready(sb, max_wait: float = 20.0) -> str:
         elif not is_challenge_page(html):
             return html
 
-        sb.sleep(1.5)
+        sb.sleep(2.0)
         try:
             html = sb.get_page_source()
         except Exception as e:
@@ -116,7 +118,7 @@ def wait_until_ready(sb, max_wait: float = 20.0) -> str:
     return html
 
 
-def fetch_page_html(sb, url: str, label: str = "페이지") -> str:
+def fetch_page_html(sb, url: str, label: str = "페이지", max_wait: float = READY_MAX_WAIT_SECONDS) -> str:
     """URL 이동 후 중간 확인/챌린지 통과 및 HTML 반환"""
     log(f"   [DEBUG] {label} 요청: {url}")
     try:
@@ -125,7 +127,7 @@ def fetch_page_html(sb, url: str, label: str = "페이지") -> str:
         log(f"   [DEBUG] {label} open 경고: {e}")
 
     sb.sleep(2.0)
-    html = wait_until_ready(sb, max_wait=20.0)
+    html = wait_until_ready(sb, max_wait=max_wait)
 
     log(
         f"   [DEBUG] {label} 완료 | url={sb.get_current_url()} | title=\"{get_page_title(html)}\" | len={len(html)}"
@@ -178,11 +180,19 @@ def run_full_crawler():
 
     with SB(uc=True, xvfb=True) as sb:
         log("🏠 메인 페이지 초기 접속 및 세션 확보...")
-        home_html = fetch_page_html(sb, TARGET_DOMAIN, label="메인")
+        home_html = ""
+        for attempt in range(1, MAIN_MAX_ATTEMPTS + 1):
+            log(f"   [DEBUG] 메인 접속 시도 {attempt}/{MAIN_MAX_ATTEMPTS}")
+            home_html = fetch_page_html(sb, TARGET_DOMAIN, label="메인", max_wait=READY_MAX_WAIT_SECONDS)
+            if not is_challenge_page(home_html):
+                break
+            if attempt < MAIN_MAX_ATTEMPTS:
+                wait_sec = 5.0 * attempt
+                log(f"   [DEBUG] 메인 챌린지 유지 중 → {wait_sec:.0f}초 대기 후 재시도")
+                sb.sleep(wait_sec)
+
         if is_challenge_page(home_html):
-            log("❌ 메인 페이지 챌린지가 해소되지 않았습니다.")
-            conn.close()
-            return
+            log("⚠️ 메인 페이지 챌린지가 남았지만 게시판 스캔을 이어서 진행합니다.")
 
         total_boards = len(BOARD_LIST)
         for idx, board in enumerate(BOARD_LIST):
