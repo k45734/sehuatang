@@ -8,7 +8,9 @@ import argparse
 import re
 import random
 import json
+import time
 import zlib
+from datetime import datetime
 from urllib.parse import urljoin, urlparse
 from bs4 import BeautifulSoup as bs
 from seleniumbase import SB
@@ -23,8 +25,9 @@ else:
 CONFIG = {
     "TELEGRAM_TOKEN": '1017461760:AAFE3SMHoQrKS4Fany8AW6NbSUjrEF-bR1U',
     "BASE_DIR": BASE_DIR,
-    "DEFAULT_URL": "https://014.toonkor.net",
-    "SEARCH_PATH": "/bbs/search.php?sfl=wr_subject||wr_content&stx="
+    "DEFAULT_URL": "https://toonkor0.org",
+    "SEARCH_PATH": "/bbs/search.php?sfl=wr_subject||wr_content&stx=",
+    "DEFAULT_MAX_MINUTES": 300
 }
 
 
@@ -50,6 +53,31 @@ def setup_logging(name):
     logger.addHandler(fh)
 
     return logger
+
+
+def get_today_wt_day(sunday_is_zero: bool = True) -> int:
+    """오늘 요일에 해당하는 wt_day 번호를 반환합니다."""
+    # Python weekday(): 월=0, 화=1, 수=2, 목=3, 금=4, 토=5, 일=6
+    wd = datetime.now().weekday()
+    if sunday_is_zero:
+        return (wd + 1) % 7  # 일=0, 월=1, 화=2, 수=3, 목=4, 금=5, 토=6
+    return wd
+
+
+class TimeBudget:
+    """경과 시간 기준으로 크롤링 조기 종료 여부를 판단합니다."""
+
+    def __init__(self, max_seconds: int):
+        self.start = time.monotonic()
+        self.max_seconds = max(0, int(max_seconds))
+
+    def expired(self) -> bool:
+        if self.max_seconds <= 0:
+            return False
+        return (time.monotonic() - self.start) >= self.max_seconds
+
+    def elapsed(self) -> float:
+        return time.monotonic() - self.start
 
 
 class WebtoonManager:
@@ -303,8 +331,13 @@ class WebtoonManager:
 
                 await self.send_to_channel(b64_list, TARGET_CHANNEL)
 
-    async def run_crawling(self, target_title=None, target_sub=None):
+    async def run_crawling(self, target_title=None, target_sub=None, today_only=True, max_minutes=None):
         original_db_path = getattr(self, 'db_path', None)
+        limit_min = CONFIG["DEFAULT_MAX_MINUTES"] if max_minutes is None else max_minutes
+        budget = TimeBudget(max_seconds=limit_min * 60)
+
+        if budget.max_seconds > 0:
+            self.logger.info(f"작업 시간 제한 설정: {limit_min}분 ({budget.max_seconds}초)")
 
         with sqlite3.connect(self.db_path, timeout=20) as conn:
             # 1. 검색 방식 수집
@@ -334,13 +367,32 @@ class WebtoonManager:
                     )
                 conn.commit()
 
-            # 2. 요일별 + 페이지별 전체 수집
+            # 2. 요일별 + 페이지별 수집 (기본: 오늘 요일 wt_day만 수집)
             else:
-                for wt_day in range(7):
+                if today_only:
+                    today_day = get_today_wt_day(sunday_is_zero=True)
+                    days_to_crawl = [today_day]
+                    self.logger.info(f"오늘 요일(wt_day={today_day}) 목록만 수집합니다.")
+                else:
+                    days_to_crawl = list(range(7))
+                    self.logger.info("전체 요일(wt_day=0~6) 목록을 수집합니다.")
+
+                stop_listing = False
+                for wt_day in days_to_crawl:
+                    if budget.expired():
+                        self.logger.info(f"목록 수집 중 제한 시간({budget.elapsed():.1f}초) 도달 -> 조기 종료")
+                        stop_listing = True
+                        break
+
                     self.logger.info(f"=== [요일 진입: wt_day={wt_day}] 크롤링 시작 ===")
                     page = 2
 
                     while True:
+                        if budget.expired():
+                            self.logger.info(f"페이지 순회 중 제한 시간({budget.elapsed():.1f}초) 도달 -> 조기 종료")
+                            stop_listing = True
+                            break
+
                         api_path = f"/skin/board/bt_webtoon/day.rows.php?wt_day={wt_day}&page={page}&fil=%EC%B5%9C%EC%8B%A0&bo_table=wtoon"
                         url = urljoin(self.base_url, api_path)
 
@@ -374,6 +426,9 @@ class WebtoonManager:
 
                         page += 1
 
+                    if stop_listing:
+                        break
+
             # 3. 타겟 목록 조회
             query = "SELECT TITLE, URL, MYTOON, IS_ADULT FROM TARGET_LIST WHERE IS_CRAWLED = 0"
             if self.gbun:
@@ -386,7 +441,12 @@ class WebtoonManager:
             self.logger.info(f"=== 총 크롤링 대상 작품 수: {len(targets)}개 ===")
 
         # 4. 작품별 크롤링
+        stop_all = False
         for t_title, t_url, t_site, is_adult in targets:
+            if budget.expired():
+                self.logger.info(f"제한 시간({budget.elapsed():.1f}초) 도달로 작품 크롤링을 종료합니다.")
+                break
+
             if self.gbun:
                 target_db = self.db_path
             else:
@@ -405,6 +465,11 @@ class WebtoonManager:
 
                 self.logger.info(f"--- [작품 진입: {t_title}] DB: {os.path.basename(target_db)}")
                 await asyncio.sleep(random.uniform(5.0, 12.0))
+
+                if budget.expired():
+                    self.logger.info(f"제한 시간({budget.elapsed():.1f}초) 도달로 상세 페이지 요청 전 종료합니다.")
+                    stop_all = True
+                    break
 
                 detail_url = urljoin(self.base_url, t_url)
                 det_res = await asyncio.to_thread(self.get_html, detail_url, 120)
@@ -450,7 +515,14 @@ class WebtoonManager:
                 if not final_list:
                     continue
 
+                completed_all_eps = True
                 for ep_info in final_list:
+                    if budget.expired():
+                        self.logger.info(f"회차 처리 중 제한 시간({budget.elapsed():.1f}초) 도달 -> 중단")
+                        completed_all_eps = False
+                        stop_all = True
+                        break
+
                     ep_path = ep_info['path']
                     raw_name = ep_info['name']
 
@@ -475,6 +547,7 @@ class WebtoonManager:
                     img_res = await asyncio.to_thread(self.get_html, ep_url, 120)
                     if not img_res:
                         self.logger.error(f"데이터를 받지 못해 해당 회차를 건너뜁니다: {ep_url}")
+                        completed_all_eps = False
                         continue
 
                     actual_data = []
@@ -497,6 +570,7 @@ class WebtoonManager:
                                 })
 
                     if not actual_data:
+                        completed_all_eps = False
                         continue
 
                     for idx, d in enumerate(actual_data):
@@ -510,12 +584,16 @@ class WebtoonManager:
                     self.logger.info(f"    └ {ep_name} ({len(actual_data)}장) 저장 완료")
                     await asyncio.sleep(random.uniform(1.2, 1.8))
 
-                if not target_title:
+                if not target_title and completed_all_eps:
                     conn.execute("UPDATE TARGET_LIST SET IS_CRAWLED = 1 WHERE URL = ?", (t_url,))
                     conn.commit()
 
+            if stop_all:
+                break
+
         if original_db_path:
             self.db_path = original_db_path
+        self.logger.info(f"크롤링 종료 (총 경과 시간: {budget.elapsed():.1f}초)")
 
 
 async def main():
@@ -524,16 +602,25 @@ async def main():
     parser.add_argument('--title', help='제목')
     parser.add_argument('--sub', help='회차')
     parser.add_argument('--tel_msg', help='대상')
+    parser.add_argument('--all-days', action='store_true', help='오늘 요일만이 아닌 전체 요일(0~6) 수집')
+    parser.add_argument('--max-minutes', type=int, default=CONFIG["DEFAULT_MAX_MINUTES"], help='최대 실행 시간(분), 0이면 무제한')
     args = parser.parse_args()
+
+    today_only = not args.all_days
 
     if args.gbun:
         gbun_list = args.gbun.split(',')
         for g in gbun_list:
             g = g.strip()
-            print(f"[*] {g} 모드 크롤링 시작")
+            print(f"[*] {g} 모드 크롤링 시작 (today_only={today_only}, max_minutes={args.max_minutes})")
             mgr = WebtoonManager(gbun=g, tel_targets=[])
             await mgr.initialize()
-            await mgr.run_crawling(target_title=args.title, target_sub=args.sub)
+            await mgr.run_crawling(
+                target_title=args.title,
+                target_sub=args.sub,
+                today_only=today_only,
+                max_minutes=args.max_minutes
+            )
 
     if args.tel_msg:
         print("[*] 텔레그램 알림 전송 시작")
