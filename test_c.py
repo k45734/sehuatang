@@ -27,7 +27,7 @@ CONFIG = {
     "BASE_DIR": BASE_DIR,
     "DEFAULT_URL": "https://toonkor0.org",
     "SEARCH_PATH": "/bbs/search.php?sfl=wr_subject||wr_content&stx=",
-    "DEFAULT_MAX_MINUTES": 300
+    "DEFAULT_MAX_MINUTES": 120
 }
 
 
@@ -65,7 +65,7 @@ def get_today_wt_day(sunday_is_zero: bool = True) -> int:
 
 
 class TimeBudget:
-    """경과 시간 기준으로 크롤링 조기 종료 여부를 판단합니다."""
+    """경과 시간 기준으로 작업 조기 종료 여부를 판단합니다."""
 
     def __init__(self, max_seconds: int):
         self.start = time.monotonic()
@@ -83,7 +83,7 @@ class TimeBudget:
 class WebtoonManager:
     def __init__(self, gbun=None, tel_targets=None):
         self.gbun = gbun
-        self.tel_targets = tel_targets if tel_targets else []
+        self.tel_targets = [t.strip() for t in tel_targets if t.strip()] if tel_targets else []
 
         self.logger = setup_logging(gbun if gbun else "alim_service")
 
@@ -98,7 +98,6 @@ class WebtoonManager:
             self._init_db()
 
     def _sb_kwargs(self):
-        # 서버/Docker 등 GUI 없는 환경이면 xvfb=True 또는 headless 설정을 환경에 맞게 조정하세요.
         is_linux = os.name != 'nt'
         return {
             "uc": True,
@@ -249,8 +248,9 @@ class WebtoonManager:
                 self.logger.error(f"❌ 쿠키 로드 실패: {e}")
         return None
 
-    def _init_db(self):
-        with sqlite3.connect(self.db_path) as conn:
+    def _init_db(self, db_path=None):
+        target = db_path if db_path else self.db_path
+        with sqlite3.connect(target) as conn:
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS TARGET_LIST "
                 "(TITLE TEXT, URL TEXT UNIQUE, MYTOON TEXT, IS_CRAWLED INTEGER DEFAULT 0, IS_ADULT INTEGER DEFAULT 0)"
@@ -262,14 +262,24 @@ class WebtoonManager:
             )
             conn.commit()
 
-    async def send_to_channel(self, data_list, channel_id):
-        bot = Bot(token=CONFIG["TELEGRAM_TOKEN"])
+    async def send_to_channel(self, data_list, channel_id, budget=None) -> bool:
+        """텔레그램 채널로 청크 단위 전송을 수행하고, 전체 성공 여부를 반환합니다."""
+        token = CONFIG.get("TELEGRAM_TOKEN", "").strip()
+        if not token:
+            self.logger.error("TELEGRAM_TOKEN 환경 변수가 설정되어 있지 않아 전송을 중단합니다.")
+            return False
+
+        bot = Bot(token=token)
         chunk_size = 30
         chunks = [data_list[i:i + chunk_size] for i in range(0, len(data_list), chunk_size)]
 
         self.logger.info(f"텔레그램 전송 시작: 총 {len(data_list)}개 항목 ({len(chunks)}개 청크로 분할)")
 
         for idx, chunk in enumerate(chunks, 1):
+            if budget and budget.expired():
+                self.logger.info(f"청크 전송 중 제한 시간({budget.elapsed():.1f}초) 도달 -> 에피소드 미완료 처리 후 중단")
+                return False
+
             json_str = json.dumps(chunk)
             compressed = zlib.compress(json_str.encode('utf-8'), level=9)
             b64_data = base64.b64encode(compressed).decode()
@@ -279,15 +289,25 @@ class WebtoonManager:
                 await asyncio.sleep(3.5)
             except Exception as e:
                 self.logger.error(f"-> 텔레그램 청크 {idx}/{len(chunks)} 전송 실패: {e}")
+                return False
 
-    async def run_alim(self, target_title=None, target_subtitle=None):
+        return True
+
+    async def run_alim(self, target_title=None, target_subtitle=None, max_minutes=60):
         TARGET_CHANNEL = "@webtoon_db"
+        limit_min = 60 if max_minutes is None else max_minutes
+        budget = TimeBudget(max_seconds=limit_min * 60)
+
+        if budget.max_seconds > 0:
+            self.logger.info(f"텔레그램 알림 시간 제한 설정: {limit_min}분 ({budget.max_seconds}초)")
+
         target_episodes = []
         for target in self.tel_targets:
             db_p = os.path.join(CONFIG["BASE_DIR"], "db", f"webtoonserver_{target}.db")
             if not os.path.exists(db_p):
+                self.logger.warning(f"DB 파일이 존재하지 않아 건너뜁니다: {db_p}")
                 continue
-            with sqlite3.connect(db_p) as conn:
+            with sqlite3.connect(db_p, timeout=20) as conn:
                 query = "SELECT TITLE, SUBTITLE, TOTAL_COUNT, COUNT(IMG_NUM) FROM TOON WHERE COMPLETE = 'False' "
                 params = []
                 if target_title:
@@ -305,9 +325,16 @@ class WebtoonManager:
             self.logger.info("알림 전송 대상 에피소드가 없습니다.")
             return
 
+        self.logger.info(f"총 알림 전송 대상 에피소드: {len(target_episodes)}개")
+        sent_count = 0
+
         for ep in target_episodes:
+            if budget.expired():
+                self.logger.info(f"제한 시간({budget.elapsed():.1f}초) 도달로 알림 전송을 조기 종료합니다. (완료: {sent_count}/{len(target_episodes)}개)")
+                break
+
             self.logger.info(f"알림 대상 처리 중: [{ep['type']}] {ep['title']} - {ep['subtitle']}")
-            with sqlite3.connect(ep['db_path']) as conn:
+            with sqlite3.connect(ep['db_path'], timeout=20) as conn:
                 rows = conn.execute(
                     """
                     SELECT TITLE, SUBTITLE, IMAGE, IMG_NUM, TOTAL_COUNT
@@ -317,6 +344,9 @@ class WebtoonManager:
                     """,
                     (ep['title'], ep['subtitle'])
                 ).fetchall()
+
+                if not rows:
+                    continue
 
                 b64_list = []
                 for r in rows:
@@ -329,7 +359,21 @@ class WebtoonManager:
                     item_list[8] = ep['type']
                     b64_list.append(item_list)
 
-                await self.send_to_channel(b64_list, TARGET_CHANNEL)
+                success = await self.send_to_channel(b64_list, TARGET_CHANNEL, budget=budget)
+                if success:
+                    conn.execute(
+                        "UPDATE TOON SET COMPLETE = 'True' WHERE TITLE = ? AND SUBTITLE = ?",
+                        (ep['title'], ep['subtitle'])
+                    )
+                    conn.commit()
+                    sent_count += 1
+                    self.logger.info(f"✅ 전송 완료 및 COMPLETE='True' 갱신: [{ep['type']}] {ep['title']} - {ep['subtitle']}")
+                else:
+                    self.logger.warning(f"⚠️ 전송 미완료로 COMPLETE='False' 유지: [{ep['type']}] {ep['title']} - {ep['subtitle']}")
+                    if budget.expired():
+                        break
+
+        self.logger.info(f"텔레그램 알림 종료 (총 완료: {sent_count}개, 경과 시간: {budget.elapsed():.1f}초)")
 
     async def run_crawling(self, target_title=None, target_sub=None, today_only=True, max_minutes=None):
         original_db_path = getattr(self, 'db_path', None)
@@ -453,16 +497,9 @@ class WebtoonManager:
                 target_gbun = "adult" if is_adult == 1 else "normal"
                 target_db = os.path.join(CONFIG["BASE_DIR"], "db", f"webtoonserver_{target_gbun}.db")
 
-            with sqlite3.connect(target_db, timeout=20) as conn:
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS TARGET_LIST "
-                    "(TITLE TEXT PRIMARY KEY, URL TEXT, MYTOON TEXT, IS_ADULT INTEGER, IS_CRAWLED INTEGER DEFAULT 0)"
-                )
-                conn.execute(
-                    "CREATE TABLE IF NOT EXISTS TOON "
-                    "(TITLE TEXT, EP_NAME TEXT, SITE TEXT, PATH TEXT, IMAGE TEXT, NUM TEXT, COMPLETE TEXT, TOTAL INTEGER)"
-                )
+            self._init_db(target_db)
 
+            with sqlite3.connect(target_db, timeout=20) as conn:
                 self.logger.info(f"--- [작품 진입: {t_title}] DB: {os.path.basename(target_db)}")
                 await asyncio.sleep(random.uniform(5.0, 12.0))
 
@@ -576,8 +613,9 @@ class WebtoonManager:
                     for idx, d in enumerate(actual_data):
                         num = d['num'] if d['num'] else str(idx + 1).zfill(3)
                         conn.execute(
-                            "INSERT INTO TOON VALUES (?,?,?,?,?,?,?,?) "
-                            "ON CONFLICT DO UPDATE SET IMAGE=EXCLUDED.IMAGE, COMPLETE='False'",
+                            "INSERT INTO TOON (TITLE, SUBTITLE, SITE, URL, IMAGE, IMG_NUM, COMPLETE, TOTAL_COUNT) "
+                            "VALUES (?,?,?,?,?,?,?,?) "
+                            "ON CONFLICT(TITLE, SUBTITLE, IMG_NUM) DO UPDATE SET IMAGE=EXCLUDED.IMAGE, COMPLETE='False'",
                             (t_title, ep_name, t_site, ep_path, d['src'], num, 'False', len(actual_data))
                         )
                     conn.commit()
@@ -603,7 +641,7 @@ async def main():
     parser.add_argument('--sub', help='회차')
     parser.add_argument('--tel_msg', help='대상')
     parser.add_argument('--all-days', action='store_true', help='오늘 요일만이 아닌 전체 요일(0~6) 수집')
-    parser.add_argument('--max-minutes', type=int, default=CONFIG["DEFAULT_MAX_MINUTES"], help='최대 실행 시간(분), 0이면 무제한')
+    parser.add_argument('--max-minutes', type=int, default=None, help='최대 실행 시간(분), 0이면 무제한')
     args = parser.parse_args()
 
     today_only = not args.all_days
@@ -612,20 +650,28 @@ async def main():
         gbun_list = args.gbun.split(',')
         for g in gbun_list:
             g = g.strip()
-            print(f"[*] {g} 모드 크롤링 시작 (today_only={today_only}, max_minutes={args.max_minutes})")
+            if not g:
+                continue
+            crawl_min = CONFIG["DEFAULT_MAX_MINUTES"] if args.max_minutes is None else args.max_minutes
+            print(f"[*] {g} 모드 크롤링 시작 (today_only={today_only}, max_minutes={crawl_min})")
             mgr = WebtoonManager(gbun=g, tel_targets=[])
             await mgr.initialize()
             await mgr.run_crawling(
                 target_title=args.title,
                 target_sub=args.sub,
                 today_only=today_only,
-                max_minutes=args.max_minutes
+                max_minutes=crawl_min
             )
 
     if args.tel_msg:
-        print("[*] 텔레그램 알림 전송 시작")
+        alim_min = 60 if args.max_minutes is None else args.max_minutes
+        print(f"[*] 텔레그램 알림 전송 시작 (targets={args.tel_msg}, max_minutes={alim_min})")
         mgr_alim = WebtoonManager(tel_targets=args.tel_msg.split(','))
-        await mgr_alim.run_alim(target_title=args.title, target_subtitle=args.sub)
+        await mgr_alim.run_alim(
+            target_title=args.title,
+            target_subtitle=args.sub,
+            max_minutes=alim_min
+        )
 
 
 if __name__ == "__main__":
