@@ -16,6 +16,13 @@ from bs4 import BeautifulSoup as bs
 from seleniumbase import SB
 from telegram import Bot
 
+try:
+    from curl_cffi import requests as cffi_requests
+    HAS_CURL_CFFI = True
+except ImportError:
+    cffi_requests = None
+    HAS_CURL_CFFI = False
+
 # [1. 설정]
 if os.name == 'nt':
     BASE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
@@ -27,7 +34,8 @@ CONFIG = {
     "BASE_DIR": BASE_DIR,
     "DEFAULT_URL": "https://toonkor0.org",
     "SEARCH_PATH": "/bbs/search.php?sfl=wr_subject||wr_content&stx=",
-    "DEFAULT_MAX_MINUTES": 120
+    "DEFAULT_MAX_MINUTES": 120,
+    "CURL_IMPERSONATE": "chrome124",
 }
 
 
@@ -57,10 +65,9 @@ def setup_logging(name):
 
 def get_today_wt_day(sunday_is_zero: bool = True) -> int:
     """오늘 요일에 해당하는 wt_day 번호를 반환합니다."""
-    # Python weekday(): 월=0, 화=1, 수=2, 목=3, 금=4, 토=5, 일=6
     wd = datetime.now().weekday()
     if sunday_is_zero:
-        return (wd + 1) % 7  # 일=0, 월=1, 화=2, 수=3, 목=4, 금=5, 토=6
+        return (wd + 1) % 7
     return wd
 
 
@@ -81,12 +88,20 @@ class TimeBudget:
 
 
 class WebtoonManager:
-    def __init__(self, gbun=None, tel_targets=None):
+    def __init__(self, gbun=None, tel_targets=None, use_sb=False, sb_fallback=False):
         self.gbun = None if (not gbun or str(gbun).strip().lower() == "all") else str(gbun).strip().lower()
         self.tel_targets = [t.strip() for t in tel_targets if t.strip()] if tel_targets else []
+        self.sb_fallback = bool(sb_fallback)
+        self.use_sb = bool(use_sb) or (not HAS_CURL_CFFI and not self.sb_fallback)
 
         log_name = self.gbun if self.gbun else ("all_crawl" if not self.tel_targets else "alim_service")
         self.logger = setup_logging(log_name)
+
+        if not HAS_CURL_CFFI and not use_sb:
+            if self.sb_fallback:
+                self.logger.warning("curl_cffi가 설치되어 있지 않아 SeleniumBase 폴백으로 동작합니다.")
+            else:
+                self.logger.warning("curl_cffi가 설치되어 있지 않아 SeleniumBase 모드로 자동 전환합니다.")
 
         self.config_file = os.path.join(CONFIG["BASE_DIR"], "site_config.json")
         cookie_suffix = self.gbun if self.gbun else "all"
@@ -122,7 +137,81 @@ class WebtoonManager:
             "xvfb": is_linux,
         }
 
-    def _fetch_page_sync(self, url, wait_sec=3.0):
+    def _looks_like_challenge(self, status_code: int, html: str) -> bool:
+        if status_code in (403, 429, 503):
+            return True
+        if not html or len(html) < 800:
+            return True
+        lowered = html.lower()
+        challenge_markers = (
+            "just a moment",
+            "cf-browser-verification",
+            "challenge-platform",
+            "ddos-guard",
+            "attention required! | cloudflare",
+        )
+        return any(m in lowered for m in challenge_markers)
+
+    def _fetch_with_curl_cffi(self, url: str, referer: str = None, timeout: int = 30):
+        """curl_cffi로 페이지를 요청하고 (final_url, html, blocked_or_failed)를 반환합니다."""
+        if not HAS_CURL_CFFI:
+            return url, None, True
+
+        saved = self.load_cookies() or {}
+        ua = saved.get("_user_agent")
+        cookies = {k: v for k, v in saved.items() if not k.startswith("_") and v is not None}
+
+        headers = {
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+            "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+        }
+        if ua:
+            headers["User-Agent"] = str(ua)
+        if referer:
+            headers["Referer"] = referer
+
+        try:
+            resp = cffi_requests.get(
+                url,
+                headers=headers,
+                cookies=cookies,
+                impersonate=CONFIG.get("CURL_IMPERSONATE", "chrome124"),
+                timeout=timeout,
+                allow_redirects=True,
+            )
+            html = resp.text or ""
+            final_url = str(resp.url) if getattr(resp, "url", None) else url
+
+            try:
+                if resp.cookies:
+                    merged = dict(saved)
+                    for k, v in resp.cookies.items():
+                        merged[k] = v
+                    self.save_cookies(merged)
+            except Exception:
+                pass
+
+            if self._looks_like_challenge(resp.status_code, html):
+                self.logger.warning(f"curl_cffi 차단/응답 이상 감지 (status={resp.status_code}, len={len(html)}): {url}")
+                return final_url, None, True
+
+            return final_url, html, False
+        except Exception as e:
+            self.logger.warning(f"curl_cffi 요청 실패 ({url}): {e}")
+            return url, None, True
+
+    def _fetch_page_sync(self, url, wait_sec=3.0, referer=None, timeout=120):
+        """기본 curl_cffi 사용, --sb-fallback 지정 시 차단/실패 시에만 SeleniumBase를 사용합니다."""
+        if not self.use_sb:
+            final_url, html, blocked_or_failed = self._fetch_with_curl_cffi(
+                url, referer=referer, timeout=min(timeout, 30)
+            )
+            if not blocked_or_failed and html:
+                return final_url, html
+            if not self.sb_fallback:
+                return final_url, None
+            self.logger.info(f"curl_cffi 차단/실패 -> SeleniumBase 폴백으로 전환: {url}")
+
         saved_cookies = self.load_cookies()
         with SB(**self._sb_kwargs()) as sb:
             sb.uc_open_with_reconnect(url, reconnect_time=4)
@@ -162,7 +251,13 @@ class WebtoonManager:
             return
         if not self.base_url:
             self.base_url = await self.init_base_url()
-            self.logger.info(f"초기 URL 설정 완료: {self.base_url}")
+            if self.use_sb:
+                engine_mode = "SeleniumBase only"
+            elif self.sb_fallback:
+                engine_mode = "curl_cffi + SB fallback"
+            else:
+                engine_mode = "curl_cffi only"
+            self.logger.info(f"초기 URL 설정 완료: {self.base_url} (전송 엔진: {engine_mode})")
 
     async def init_base_url(self):
         """저장된 URL을 불러오거나, 차단 시 다음 URL을 찾아내어 저장합니다."""
@@ -191,7 +286,7 @@ class WebtoonManager:
         return final_url
 
     def check_url_sync(self, url):
-        """SeleniumBase로 접속하여 도메인 리다이렉트 및 사이트 유효성을 검증합니다."""
+        """도메인 리다이렉트 및 사이트 유효성을 검증합니다."""
         parsed = urlparse(url)
         domain_only = f"{parsed.scheme}://{parsed.netloc}"
 
@@ -207,20 +302,20 @@ class WebtoonManager:
                 self.base_url = current_domain
                 return current_domain
         except Exception as e:
-            self.logger.warning(f"SeleniumBase 접속 실패 ({domain_only}): {e}")
+            self.logger.warning(f"접속 검증 실패 ({domain_only}): {e}")
 
         return None
 
-    def get_html(self, url, timeout=120):
-        """SeleniumBase를 통해 페이지 HTML을 가져옵니다."""
+    def get_html(self, url, timeout=120, referer=None):
+        """페이지 HTML을 가져옵니다."""
         try:
             wait_sec = random.uniform(2.0, 4.0)
-            _, html = self._fetch_page_sync(url, wait_sec=wait_sec)
+            _, html = self._fetch_page_sync(url, wait_sec=wait_sec, referer=referer, timeout=timeout)
             if html and len(html) > 1000:
                 return html
             self.logger.warning(f"수신된 HTML이 짧거나 유효하지 않습니다: {url}")
         except Exception as e:
-            self.logger.error(f"SeleniumBase 페이지 로드 에러 ({url}): {e}")
+            self.logger.error(f"페이지 로드 에러 ({url}): {e}")
 
         return None
 
@@ -441,7 +536,7 @@ class WebtoonManager:
         if target_title:
             url = self.base_url + CONFIG['SEARCH_PATH'] + target_title
             await asyncio.sleep(random.uniform(5.0, 12.0))
-            res = await asyncio.to_thread(self.get_html, url, 120)
+            res = await asyncio.to_thread(self.get_html, url, 120, self.base_url)
 
             if res is None:
                 self.logger.error("데이터 수집 실패")
@@ -490,7 +585,7 @@ class WebtoonManager:
                     url = urljoin(self.base_url, api_path)
 
                     await asyncio.sleep(random.uniform(2.0, 5.0))
-                    res = await asyncio.to_thread(self.get_html, url, 120)
+                    res = await asyncio.to_thread(self.get_html, url, 120, self.base_url)
 
                     if res is None:
                         self.logger.error(f"데이터 수집 실패 (day: {wt_day}, page: {page})")
@@ -542,7 +637,7 @@ class WebtoonManager:
                     break
 
                 detail_url = urljoin(self.base_url, t_url)
-                det_res = await asyncio.to_thread(self.get_html, detail_url, 120)
+                det_res = await asyncio.to_thread(self.get_html, detail_url, 120, self.base_url)
                 if det_res is None:
                     self.logger.warning(f"상세 페이지를 불러오지 못해 건너뜁니다: {t_title} ({detail_url})")
                     continue
@@ -614,7 +709,7 @@ class WebtoonManager:
 
                     await asyncio.sleep(random.uniform(5.0, 12.0))
                     ep_url = urljoin(self.base_url, ep_path)
-                    img_res = await asyncio.to_thread(self.get_html, ep_url, 120)
+                    img_res = await asyncio.to_thread(self.get_html, ep_url, 120, detail_url)
                     if not img_res:
                         self.logger.error(f"데이터를 받지 못해 해당 회차를 건너뜁니다: {ep_url}")
                         completed_all_eps = False
@@ -673,6 +768,8 @@ async def main():
     parser.add_argument('--tel_msg', help='대상')
     parser.add_argument('--all-days', action='store_true', help='오늘 요일만이 아닌 전체 요일(0~6) 수집')
     parser.add_argument('--max-minutes', type=int, default=None, help='최대 실행 시간(분), 0이면 무제한')
+    parser.add_argument('--sb-fallback', action='store_true', help='curl_cffi 차단/실패 시에만 SeleniumBase 폴백 사용')
+    parser.add_argument('--use-sb', action='store_true', help='처음부터 SeleniumBase(SB)만 강제 사용')
     args = parser.parse_args()
 
     today_only = not args.all_days
@@ -681,8 +778,8 @@ async def main():
         raw_tokens = [t.strip().lower() for t in args.gbun.split(',') if t.strip()]
         if "all" in raw_tokens:
             crawl_min = CONFIG["DEFAULT_MAX_MINUTES"] if args.max_minutes is None else args.max_minutes
-            print(f"[*] all(adult+normal) 통합 모드 크롤링 시작 (today_only={today_only}, max_minutes={crawl_min})")
-            mgr = WebtoonManager(gbun="all", tel_targets=[])
+            print(f"[*] all(adult+normal) 통합 모드 크롤링 시작 (today_only={today_only}, max_minutes={crawl_min}, sb_fallback={args.sb_fallback}, use_sb={args.use_sb})")
+            mgr = WebtoonManager(gbun="all", tel_targets=[], use_sb=args.use_sb, sb_fallback=args.sb_fallback)
             await mgr.initialize()
             await mgr.run_crawling(
                 target_title=args.title,
@@ -693,8 +790,8 @@ async def main():
         else:
             for g in raw_tokens:
                 crawl_min = CONFIG["DEFAULT_MAX_MINUTES"] if args.max_minutes is None else args.max_minutes
-                print(f"[*] {g} 모드 크롤링 시작 (today_only={today_only}, max_minutes={crawl_min})")
-                mgr = WebtoonManager(gbun=g, tel_targets=[])
+                print(f"[*] {g} 모드 크롤링 시작 (today_only={today_only}, max_minutes={crawl_min}, sb_fallback={args.sb_fallback}, use_sb={args.use_sb})")
+                mgr = WebtoonManager(gbun=g, tel_targets=[], use_sb=args.use_sb, sb_fallback=args.sb_fallback)
                 await mgr.initialize()
                 await mgr.run_crawling(
                     target_title=args.title,
