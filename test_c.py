@@ -82,20 +82,37 @@ class TimeBudget:
 
 class WebtoonManager:
     def __init__(self, gbun=None, tel_targets=None):
-        self.gbun = gbun
+        self.gbun = None if (not gbun or str(gbun).strip().lower() == "all") else str(gbun).strip().lower()
         self.tel_targets = [t.strip() for t in tel_targets if t.strip()] if tel_targets else []
 
-        self.logger = setup_logging(gbun if gbun else "alim_service")
+        log_name = self.gbun if self.gbun else ("all_crawl" if not self.tel_targets else "alim_service")
+        self.logger = setup_logging(log_name)
 
         self.config_file = os.path.join(CONFIG["BASE_DIR"], "site_config.json")
-        self.cookie_file = os.path.join(CONFIG["BASE_DIR"], f"webtoon_cookie_{gbun}.json")
+        cookie_suffix = self.gbun if self.gbun else "all"
+        self.cookie_file = os.path.join(CONFIG["BASE_DIR"], f"webtoon_cookie_{cookie_suffix}.json")
         self.base_url = None
 
-        if self.gbun:
-            db_dir = os.path.join(CONFIG["BASE_DIR"], "db")
-            os.makedirs(db_dir, exist_ok=True)
+        db_dir = os.path.join(CONFIG["BASE_DIR"], "db")
+        os.makedirs(db_dir, exist_ok=True)
+
+        self.adult_db_path = os.path.join(db_dir, "webtoonserver_adult.db")
+        self.normal_db_path = os.path.join(db_dir, "webtoonserver_normal.db")
+
+        if self.gbun in ("adult", "normal"):
             self.db_path = os.path.join(db_dir, f"webtoonserver_{self.gbun}.db")
-            self._init_db()
+            self._init_db(self.db_path)
+        elif not self.tel_targets:
+            self._init_db(self.adult_db_path)
+            self._init_db(self.normal_db_path)
+            self.db_path = self.normal_db_path
+        else:
+            self.db_path = None
+
+    def _get_db_by_adult(self, is_adult: int) -> str:
+        db_path = self.adult_db_path if int(is_adult or 0) == 1 else self.normal_db_path
+        self._init_db(db_path)
+        return db_path
 
     def _sb_kwargs(self):
         is_linux = os.name != 'nt'
@@ -262,6 +279,41 @@ class WebtoonManager:
             )
             conn.commit()
 
+    def _upsert_target_item(self, title, href, is_adult):
+        target_db = self._get_db_by_adult(is_adult)
+        with sqlite3.connect(target_db, timeout=20) as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO TARGET_LIST (TITLE, URL, MYTOON, IS_ADULT) VALUES (?, ?, ?, ?)",
+                (title, href, "WEB", is_adult)
+            )
+            conn.commit()
+
+    def _load_targets(self, target_title=None):
+        """대상 작품 목록을 (title, url, site, is_adult, db_path) 튜플 리스트로 반환합니다."""
+        if self.gbun in ("adult", "normal"):
+            dbs_to_read = [self._get_db_by_adult(1 if self.gbun == "adult" else 0)]
+        else:
+            dbs_to_read = [self._get_db_by_adult(1), self._get_db_by_adult(0)]
+
+        targets = []
+        seen_urls = set()
+
+        for db_p in dbs_to_read:
+            with sqlite3.connect(db_p, timeout=20) as conn:
+                query = "SELECT TITLE, URL, MYTOON, IS_ADULT FROM TARGET_LIST WHERE IS_CRAWLED = 0"
+                params = []
+                if target_title:
+                    query += " AND TITLE LIKE ? "
+                    params.append(f"%{target_title}%")
+                rows = conn.execute(query, params).fetchall()
+                for t_title, t_url, t_site, is_adult in rows:
+                    if t_url in seen_urls:
+                        continue
+                    seen_urls.add(t_url)
+                    targets.append((t_title, t_url, t_site, is_adult, db_p))
+
+        return targets
+
     async def send_to_channel(self, data_list, channel_id, budget=None) -> bool:
         """텔레그램 채널로 청크 단위 전송을 수행하고, 전체 성공 여부를 반환합니다."""
         token = CONFIG.get("TELEGRAM_TOKEN", "").strip()
@@ -376,131 +428,112 @@ class WebtoonManager:
         self.logger.info(f"텔레그램 알림 종료 (총 완료: {sent_count}개, 경과 시간: {budget.elapsed():.1f}초)")
 
     async def run_crawling(self, target_title=None, target_sub=None, today_only=True, max_minutes=None):
-        original_db_path = getattr(self, 'db_path', None)
+        mode_label = self.gbun if self.gbun else "all(adult+normal)"
+        self.logger.info(f"크롤링 모드: {mode_label}")
+
         limit_min = CONFIG["DEFAULT_MAX_MINUTES"] if max_minutes is None else max_minutes
         budget = TimeBudget(max_seconds=limit_min * 60)
 
         if budget.max_seconds > 0:
             self.logger.info(f"작업 시간 제한 설정: {limit_min}분 ({budget.max_seconds}초)")
 
-        with sqlite3.connect(self.db_path, timeout=20) as conn:
-            # 1. 검색 방식 수집
-            if target_title:
-                url = self.base_url + CONFIG['SEARCH_PATH'] + target_title
-                await asyncio.sleep(random.uniform(5.0, 12.0))
-                res = await asyncio.to_thread(self.get_html, url, 120)
+        # 1. 검색 방식 수집
+        if target_title:
+            url = self.base_url + CONFIG['SEARCH_PATH'] + target_title
+            await asyncio.sleep(random.uniform(5.0, 12.0))
+            res = await asyncio.to_thread(self.get_html, url, 120)
 
-                if res is None:
-                    self.logger.error("데이터 수집 실패")
-                    return
+            if res is None:
+                self.logger.error("데이터 수집 실패")
+                return
 
-                soup = bs(res, "html.parser")
-                items = soup.select('li.section-item') or soup.select('.media-body') or soup.select('.list-item')
+            soup = bs(res, "html.parser")
+            items = soup.select('li.section-item') or soup.select('.media-body') or soup.select('.list-item')
 
-                for item in items:
-                    a_tag = item.select_one('a')
-                    if not a_tag:
-                        continue
-                    title, href = a_tag.get_text(strip=True), a_tag.get('href', '')
-                    if target_title and target_title not in title:
-                        continue
-                    is_adult = 1 if item.select_one('.toon-adult') else 0
-                    conn.execute(
-                        "INSERT OR IGNORE INTO TARGET_LIST (TITLE, URL, MYTOON, IS_ADULT) VALUES (?, ?, ?, ?)",
-                        (title, href, "WEB", is_adult)
-                    )
-                conn.commit()
+            for item in items:
+                a_tag = item.select_one('a')
+                if not a_tag:
+                    continue
+                title, href = a_tag.get_text(strip=True), a_tag.get('href', '')
+                if target_title and target_title not in title:
+                    continue
+                is_adult = 1 if item.select_one('.toon-adult') else 0
+                self._upsert_target_item(title, href, is_adult)
 
-            # 2. 요일별 + 페이지별 수집 (기본: 오늘 요일 wt_day만 수집)
+        # 2. 요일별 + 페이지별 수집 (기본: 오늘 요일 wt_day만 수집)
+        else:
+            if today_only:
+                today_day = get_today_wt_day(sunday_is_zero=True)
+                days_to_crawl = [today_day]
+                self.logger.info(f"오늘 요일(wt_day={today_day}) 목록만 수집합니다.")
             else:
-                if today_only:
-                    today_day = get_today_wt_day(sunday_is_zero=True)
-                    days_to_crawl = [today_day]
-                    self.logger.info(f"오늘 요일(wt_day={today_day}) 목록만 수집합니다.")
-                else:
-                    days_to_crawl = list(range(7))
-                    self.logger.info("전체 요일(wt_day=0~6) 목록을 수집합니다.")
+                days_to_crawl = list(range(7))
+                self.logger.info("전체 요일(wt_day=0~6) 목록을 수집합니다.")
 
-                stop_listing = False
-                for wt_day in days_to_crawl:
+            stop_listing = False
+            for wt_day in days_to_crawl:
+                if budget.expired():
+                    self.logger.info(f"목록 수집 중 제한 시간({budget.elapsed():.1f}초) 도달 -> 조기 종료")
+                    stop_listing = True
+                    break
+
+                self.logger.info(f"=== [요일 진입: wt_day={wt_day}] 크롤링 시작 ===")
+                page = 2
+
+                while True:
                     if budget.expired():
-                        self.logger.info(f"목록 수집 중 제한 시간({budget.elapsed():.1f}초) 도달 -> 조기 종료")
+                        self.logger.info(f"페이지 순회 중 제한 시간({budget.elapsed():.1f}초) 도달 -> 조기 종료")
                         stop_listing = True
                         break
 
-                    self.logger.info(f"=== [요일 진입: wt_day={wt_day}] 크롤링 시작 ===")
-                    page = 2
+                    api_path = f"/skin/board/bt_webtoon/day.rows.php?wt_day={wt_day}&page={page}&fil=%EC%B5%9C%EC%8B%A0&bo_table=wtoon"
+                    url = urljoin(self.base_url, api_path)
 
-                    while True:
-                        if budget.expired():
-                            self.logger.info(f"페이지 순회 중 제한 시간({budget.elapsed():.1f}초) 도달 -> 조기 종료")
-                            stop_listing = True
-                            break
+                    await asyncio.sleep(random.uniform(2.0, 5.0))
+                    res = await asyncio.to_thread(self.get_html, url, 120)
 
-                        api_path = f"/skin/board/bt_webtoon/day.rows.php?wt_day={wt_day}&page={page}&fil=%EC%B5%9C%EC%8B%A0&bo_table=wtoon"
-                        url = urljoin(self.base_url, api_path)
-
-                        await asyncio.sleep(random.uniform(2.0, 5.0))
-                        res = await asyncio.to_thread(self.get_html, url, 120)
-
-                        if res is None:
-                            self.logger.error(f"데이터 수집 실패 (day: {wt_day}, page: {page})")
-                            break
-
-                        soup = bs(res, "html.parser")
-                        items = soup.select('li.section-item') or soup.select('.media-body') or soup.select('.list-item') or soup.select('li')
-
-                        if not items:
-                            self.logger.info(f"-> [요일 {wt_day}] 페이지 {page}: 목록 없음. 다음 요일로 이동합니다.")
-                            break
-
-                        self.logger.info(f"--- [요일: {wt_day}, 페이지: {page}] {len(items)}개 항목 발견 ---")
-
-                        for item in items:
-                            a_tag = item.select_one('a')
-                            if not a_tag:
-                                continue
-                            title, href = a_tag.get_text(strip=True), a_tag.get('href', '')
-                            is_adult = 1 if item.select_one('.toon-adult') else 0
-                            conn.execute(
-                                "INSERT OR IGNORE INTO TARGET_LIST (TITLE, URL, MYTOON, IS_ADULT) VALUES (?, ?, ?, ?)",
-                                (title, href, "WEB", is_adult)
-                            )
-                        conn.commit()
-
-                        page += 1
-
-                    if stop_listing:
+                    if res is None:
+                        self.logger.error(f"데이터 수집 실패 (day: {wt_day}, page: {page})")
                         break
 
-            # 3. 타겟 목록 조회
-            query = "SELECT TITLE, URL, MYTOON, IS_ADULT FROM TARGET_LIST WHERE IS_CRAWLED = 0"
-            if self.gbun:
-                t_val = 1 if self.gbun == 'adult' else 0
-                query += f" AND IS_ADULT = {t_val}"
-            if target_title:
-                query += f" AND TITLE LIKE '%{target_title}%'"
+                    soup = bs(res, "html.parser")
+                    items = soup.select('li.section-item') or soup.select('.media-body') or soup.select('.list-item') or soup.select('li')
 
-            targets = conn.execute(query).fetchall()
-            self.logger.info(f"=== 총 크롤링 대상 작품 수: {len(targets)}개 ===")
+                    if not items:
+                        self.logger.info(f"-> [요일 {wt_day}] 페이지 {page}: 목록 없음. 다음 요일로 이동합니다.")
+                        break
 
-        # 4. 작품별 크롤링
+                    self.logger.info(f"--- [요일: {wt_day}, 페이지: {page}] {len(items)}개 항목 발견 ---")
+
+                    for item in items:
+                        a_tag = item.select_one('a')
+                        if not a_tag:
+                            continue
+                        title, href = a_tag.get_text(strip=True), a_tag.get('href', '')
+                        is_adult = 1 if item.select_one('.toon-adult') else 0
+                        self._upsert_target_item(title, href, is_adult)
+
+                    page += 1
+
+                if stop_listing:
+                    break
+
+        # 3. 타겟 목록 조회
+        targets = self._load_targets(target_title=target_title)
+        self.logger.info(f"=== 총 크롤링 대상 작품 수: {len(targets)}개 ===")
+
+        # 4. 작품별 크롤링 (작품의 is_adult에 따라 adult / normal DB에 저장)
         stop_all = False
-        for t_title, t_url, t_site, is_adult in targets:
+        for t_title, t_url, t_site, is_adult, target_db in targets:
             if budget.expired():
                 self.logger.info(f"제한 시간({budget.elapsed():.1f}초) 도달로 작품 크롤링을 종료합니다.")
                 break
 
-            if self.gbun:
-                target_db = self.db_path
-            else:
-                target_gbun = "adult" if is_adult == 1 else "normal"
-                target_db = os.path.join(CONFIG["BASE_DIR"], "db", f"webtoonserver_{target_gbun}.db")
-
             self._init_db(target_db)
+            gbun_label = "adult" if int(is_adult or 0) == 1 else "normal"
 
             with sqlite3.connect(target_db, timeout=20) as conn:
-                self.logger.info(f"--- [작품 진입: {t_title}] DB: {os.path.basename(target_db)}")
+                self.logger.info(f"--- [작품 진입: {t_title}] ({gbun_label}) DB: {os.path.basename(target_db)}")
                 await asyncio.sleep(random.uniform(5.0, 12.0))
 
                 if budget.expired():
@@ -629,14 +662,12 @@ class WebtoonManager:
             if stop_all:
                 break
 
-        if original_db_path:
-            self.db_path = original_db_path
         self.logger.info(f"크롤링 종료 (총 경과 시간: {budget.elapsed():.1f}초)")
 
 
 async def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--gbun', help='adult/normal')
+    parser.add_argument('--gbun', help='all / adult / normal')
     parser.add_argument('--title', help='제목')
     parser.add_argument('--sub', help='회차')
     parser.add_argument('--tel_msg', help='대상')
@@ -647,14 +678,11 @@ async def main():
     today_only = not args.all_days
 
     if args.gbun:
-        gbun_list = args.gbun.split(',')
-        for g in gbun_list:
-            g = g.strip()
-            if not g:
-                continue
+        raw_tokens = [t.strip().lower() for t in args.gbun.split(',') if t.strip()]
+        if "all" in raw_tokens:
             crawl_min = CONFIG["DEFAULT_MAX_MINUTES"] if args.max_minutes is None else args.max_minutes
-            print(f"[*] {g} 모드 크롤링 시작 (today_only={today_only}, max_minutes={crawl_min})")
-            mgr = WebtoonManager(gbun=g, tel_targets=[])
+            print(f"[*] all(adult+normal) 통합 모드 크롤링 시작 (today_only={today_only}, max_minutes={crawl_min})")
+            mgr = WebtoonManager(gbun="all", tel_targets=[])
             await mgr.initialize()
             await mgr.run_crawling(
                 target_title=args.title,
@@ -662,6 +690,18 @@ async def main():
                 today_only=today_only,
                 max_minutes=crawl_min
             )
+        else:
+            for g in raw_tokens:
+                crawl_min = CONFIG["DEFAULT_MAX_MINUTES"] if args.max_minutes is None else args.max_minutes
+                print(f"[*] {g} 모드 크롤링 시작 (today_only={today_only}, max_minutes={crawl_min})")
+                mgr = WebtoonManager(gbun=g, tel_targets=[])
+                await mgr.initialize()
+                await mgr.run_crawling(
+                    target_title=args.title,
+                    target_sub=args.sub,
+                    today_only=today_only,
+                    max_minutes=crawl_min
+                )
 
     if args.tel_msg:
         alim_min = 60 if args.max_minutes is None else args.max_minutes

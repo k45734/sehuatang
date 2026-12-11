@@ -134,14 +134,7 @@ jobs:
         env:
           PYTHONUNBUFFERED: "1"
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-        run: python -u test_c.py --gbun adult --max-minutes 120
-
-      - name: test_c.py 실행 (normal - 최대 120분)
-        if: always()
-        env:
-          PYTHONUNBUFFERED: "1"
-          TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-        run: python -u test_c.py --gbun normal --max-minutes 120
+        run: python -u test_c.py --gbun all --max-minutes 240
 
       - name: test_c.py 텔레그램 알림 전송 (최대 60분)
         if: always()
