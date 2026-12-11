@@ -11,7 +11,7 @@ on:
   workflow_dispatch:
     inputs:
       target:
-        description: "테스트할 브라우저/스크립트 (all / camoufox / seleniumbase / f / c / d)"
+        description: "테스트할 브라우저/스크립트 (all / camoufox / seleniumbase / f / c)"
         required: true
         default: "all"
         type: choice
@@ -21,7 +21,6 @@ on:
           - seleniumbase
           - f
           - c
-          - d
   schedule:
     # 예시: 매 30분마다 실행 (UTC 기준이므로 KST도 매시 00분, 30분에 동일하게 실행)
     - cron: "*/30 * * * *"
