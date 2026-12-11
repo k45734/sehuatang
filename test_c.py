@@ -23,7 +23,7 @@ else:
     BASE_DIR = "/data"
 
 CONFIG = {
-    "TELEGRAM_TOKEN": '1017461760:AAFE3SMHoQrKS4Fany8AW6NbSUjrEF-bR1U',
+    "TELEGRAM_TOKEN": os.environ.get("TELEGRAM_TOKEN", ""),
     "BASE_DIR": BASE_DIR,
     "DEFAULT_URL": "https://toonkor0.org",
     "SEARCH_PATH": "/bbs/search.php?sfl=wr_subject||wr_content&stx=",
